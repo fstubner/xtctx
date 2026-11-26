@@ -1,31 +1,81 @@
-import type { OAuthHelpers } from "@cloudflare/workers-oauth-provider";
+import type { Pool } from "pg";
 
-export interface Env {
-  DB: D1Database;
-  /** Grants, OAuth tokens and registered clients; owned by workers-oauth-provider. */
-  OAUTH_KV: KVNamespace;
-  /** Set by workers-oauth-provider before a handler runs. */
-  OAUTH_PROVIDER?: OAuthHelpers;
-  /** Holds the open baseline-MCP SSE streams; see sse-session.ts. */
-  SSE: DurableObjectNamespace;
+export interface Embedder {
+  readonly provider: string;
+  readonly model: string;
+  readonly dimensions: number;
+  embed(texts: string[]): Promise<number[][]>;
+}
+
+export interface UploadLimits {
+  maxBodyBytes: number;
+  maxMessageBytes: number;
+  maxMetadataBytes: number;
+  maxSessionsPerRequest: number;
+  maxMessagesPerRequest: number;
+}
+
+export interface DashboardAssets {
+  html: string;
+  css: string;
+  js: string;
+}
+
+export interface CloudContext {
+  pool: Pool;
+  appRole?: string;
+  embedder: Embedder | null;
+  embedOnUpload?: boolean;
+  embedOnUploadMaxJobs?: number;
+  embedOnUploadBudgetMs?: number;
+  publicUrl: string;
+  jwtSecret?: string;
+  githubClientId: string;
+  githubClientSecret?: string;
+  allowedGithubIds?: string;
+  allowedOrigins?: string;
   /**
-   * The canonical origin MCP clients reach, e.g. "https://xtctx-sync.example.com".
-   * The MCP resource is `${PUBLIC_URL}/mcp`, and every token is bound to it.
+   * Admits accounts beyond `allowedGithubIds`. Unset in this server: only
+   * allowlisted accounts can sign in, sync, search or use MCP.
    */
-  PUBLIC_URL: string;
-  GITHUB_CLIENT_ID: string;
-  /** Needed only for the browser sign-in (`/authorize`); the CLI's device flow works without it. */
-  GITHUB_CLIENT_SECRET?: string;
-  /** Required. Requests are refused with a 500 while it is unset. */
-  JWT_SECRET?: string;
+  access?: AccessExtension;
+  uploadLimits: UploadLimits;
+  dashboardAssets?: DashboardAssets;
+}
+
+export type AccountDeleteCheck =
+  | { ok: true; result?: Record<string, unknown> }
+  | { ok: false; error: string; status: number };
+
+/**
+ * Hooks a deployment that composes this server with its own code can supply,
+ * through `runCli({ access })`, to admit GitHub accounts that are not on
+ * ALLOWED_GITHUB_IDS. `hasAccess` is never asked about an allowlisted account.
+ */
+export interface AccessExtension {
+  /** Whether a signed-in, non-allowlisted account may sync, search and use MCP. */
+  hasAccess(userId: string): Promise<boolean>;
+  /** Most messages a non-allowlisted account may hold. Unset means no cap. */
+  messageQuota?: number;
+  /** Returned as `detail` to a CLI login refused for lack of access. */
+  deniedDetail?: string;
   /**
-   * Comma-separated numeric GitHub user ids allowed to sign in. Unset or empty
-   * means nobody: the server fails closed.
+   * Runs before any account's data is deleted. A failure refuses the deletion;
+   * `result` is merged into the dashboard's response.
    */
-  ALLOWED_GITHUB_IDS?: string;
-  /** Comma-separated browser origins to send CORS headers to. Unset means none. */
-  ALLOWED_ORIGINS?: string;
-  ENVIRONMENT?: string;
+  beforeAccountDelete?(userId: string): Promise<AccountDeleteCheck>;
+  /**
+   * Requests outside the server's own routes, checked before anything else and
+   * without authentication. Return null to fall through.
+   */
+  route?(request: Request, url: URL): Promise<Response | null>;
+  /**
+   * `/dashboard/api/*` requests the dashboard does not handle itself, from a
+   * signed-in account whether or not it has access. Return null for 404.
+   */
+  dashboardRoute?(request: Request, url: URL, user: AuthUser): Promise<Response | null>;
+  /** Appended to the dashboard's own stylesheet and script. */
+  dashboardAssets?: { css?: string; js?: string };
 }
 
 export interface AuthUser {
@@ -36,7 +86,7 @@ export interface AuthUser {
 
 /** The MCP tools. */
 export const SCOPE_READ = "read";
-/** POST /api/stream. Only the CLI's own login carries it. */
+/** POST /api/stream, POST /api/coverage, POST /api/tokens. */
 export const SCOPE_SYNC_WRITE = "sync:write";
 /** DELETE /api/me. Only the CLI's own login carries it. */
 export const SCOPE_ACCOUNT_DELETE = "account:delete";

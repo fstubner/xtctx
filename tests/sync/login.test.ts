@@ -112,6 +112,17 @@ describe("login and logout", () => {
     expect(existsSync(getCredentialsPath())).toBe(false);
   });
 
+  it("surfaces server-provided detail when login is denied", async () => {
+    vi.stubGlobal("fetch", vi.fn(async (url: string) =>
+      String(url).endsWith("/code")
+        ? Response.json(code)
+        : Response.json({ error: "not_allowed", detail: "Ask the operator of this server for access." }, { status: 403 }),
+    ));
+    const { wait } = clock();
+    await expect(runLogin({ syncUrl: "https://sync.test", wait })).rejects.toThrow(/Ask the operator of this server for access/);
+    expect(existsSync(getCredentialsPath())).toBe(false);
+  });
+
   it("delete-data with a login the server no longer accepts deletes nothing, says so, and keeps the login", async () => {
     await saveCredentials({ token: "tok", user, deviceId: "d", deviceName: "n", syncUrl: "https://sync.test" });
     vi.stubGlobal("fetch", vi.fn(async () => Response.json({ error: "unauthorized" }, { status: 401 })));
