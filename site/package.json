@@ -35,7 +35,7 @@
     "astro": "^7.4.13"
   },
   "devDependencies": {
-    "@astrojs/check": "^0.9.10",
+    "@astrojs/check": "^0.9.12",
     "@axe-core/cli": "^4.13.0",
     "chromedriver": "^155.0.0",
     "lighthouse": "^13.5.0",
