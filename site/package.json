@@ -30,7 +30,7 @@
     "assets:wordmark": "node ./scripts/wordmark.mjs"
   },
   "dependencies": {
-    "@astrojs/sitemap": "^3.7.4",
+    "@astrojs/sitemap": "^3.7.7",
     "@astrojs/starlight": "^0.42.6",
     "astro": "^7.4.13"
   },
