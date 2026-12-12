@@ -40,7 +40,7 @@
     "sync:version": "node scripts/sync-version.mjs",
     "version": "node scripts/sync-version.mjs",
     "test:eval": "vitest run tests/eval",
-    "test:smoke": "vitest run tests/smoke",
+    "test:smoke": "npm run build && vitest run tests/smoke",
     "capture:formats": "node scripts/capture-format-fingerprint.mjs",
     "check:upstream": "node scripts/check-upstream-versions.mjs",
     "typecheck": "tsc --noEmit -p tsconfig.test.json",
