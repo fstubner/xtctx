@@ -121,7 +121,13 @@ async function authorizeFlow(
     }),
   );
   if (approved.status !== 302) {
-    return { landing: null, html, status: approved.status, body: await approved.text() };
+    return {
+      landing: null,
+      html,
+      status: approved.status,
+      csp: approved.headers.get("Content-Security-Policy") ?? "",
+      body: await approved.text(),
+    };
   }
   return { landing: approved.headers.get("Location")!, html, toGithub };
 }
@@ -256,10 +262,18 @@ describe("Postgres-backed MCP OAuth 2.1", () => {
     const consentUrl = new URL(back.headers.get("Location")!);
     const page = await call(ctx, `${consentUrl.pathname}${consentUrl.search}`, { headers: { Cookie: jar.header() } });
     expect(page.status).toBe(200);
+    const consentCsp = page.headers.get("Content-Security-Policy") ?? "";
+    expect(consentCsp).toContain("form-action 'self' http://127.0.0.1:33418");
+    expect(consentCsp).not.toContain("*");
     const pageHtml = await page.text();
     expect(pageHtml).toContain("Published by <strong>client.example</strong>");
     expect(pageHtml).toContain("30 days");
     expect(pageHtml).toContain("xtctx sync revoke");
+
+    // Error pages keep strict form-action 'self' without external origins.
+    const errPage = await call(ctx, "/authorize");
+    expect(errPage.status).toBe(400);
+    expect(errPage.headers.get("Content-Security-Policy")).toContain("form-action 'self';");
     vi.unstubAllGlobals();
 
     const cid = await registerClient(ctx);
@@ -421,6 +435,7 @@ describe("Postgres-backed MCP OAuth 2.1", () => {
     const cidB = await registerClient(ctx);
     const emptyConsent = await authorizeFlow(ctx, cidB, 1, { projects: [] });
     expect(emptyConsent.status).toBe(400);
+    expect(emptyConsent.csp).toContain("form-action 'self' http://127.0.0.1:33418");
     const oauthB = await fullSignIn(ctx, 1, ["github.com/alice/beta"]);
 
     // Omitting repo_url MUST NOT broaden access for either credential.

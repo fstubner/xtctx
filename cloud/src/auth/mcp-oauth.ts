@@ -85,12 +85,32 @@ function formatCookie(name: string, value: string, path: string, secure: boolean
   return `${name}=${value}; Path=${path}; HttpOnly; SameSite=Lax; Max-Age=${maxAge}${secure ? "; Secure" : ""}`;
 }
 
-function htmlPage(title: string, body: string, status = 200, headers = new Headers()): Response {
+function consentFormActionSources(redirectUri: string): string[] {
+  const sources = ["'self'"];
+  try {
+    const origin = new URL(redirectUri).origin;
+    if (origin && origin !== "null" && !/[\s;,]/.test(origin)) {
+      sources.push(origin);
+    }
+  } catch {
+    // Keep strict 'self' if redirectUri cannot be parsed
+  }
+  return sources;
+}
+
+function htmlPage(
+  title: string,
+  body: string,
+  status = 200,
+  headers = new Headers(),
+  formActionSources: readonly string[] = ["'self'"],
+): Response {
+  const formAction = formActionSources.filter((s) => s && !/[\s;,]/.test(s)).join(" ") || "'self'";
   headers.set("Content-Type", "text/html; charset=utf-8");
   headers.set("Cache-Control", "no-store");
   headers.set(
     "Content-Security-Policy",
-    "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'",
+    `default-src 'none'; style-src 'unsafe-inline'; form-action ${formAction}; frame-ancestors 'none'`,
   );
   headers.set("X-Frame-Options", "DENY");
   return new Response(
@@ -405,6 +425,9 @@ export async function handleAuthorize(request: Request, ctx: CloudContext): Prom
       return htmlPage(
         `Authorize ${pending.payload.clientName}`,
         renderConsentPage(pending.payload, existingHandle),
+        200,
+        new Headers(),
+        consentFormActionSources(pending.payload.redirectUri),
       );
     }
 
@@ -525,6 +548,8 @@ export async function handleAuthorize(request: Request, ctx: CloudContext): Prom
           `Authorize ${pending.payload.clientName}`,
           renderConsentPage(pending.payload, handle, "Select at least one project before continuing."),
           400,
+          new Headers(),
+          consentFormActionSources(pending.payload.redirectUri),
         );
       }
       await withSystemDb(ctx, async (dbClient) => {
