@@ -4,7 +4,7 @@ const format=n=>Number(n||0).toLocaleString();
 const date=s=>s?new Date(s).toLocaleString():"Not reported";
 function el(tag,text,cls){const n=document.createElement(tag);if(text!==undefined)n.textContent=text;if(cls)n.className=cls;return n;}
 function error(message){$('error').textContent=message;$('error').hidden=!message;}
-function signedOut(){sessionEpoch++;listEpoch++;readerEpoch++;for(const id of ['stats','providers','uploads','source-coverage','attention-items','projects-table','skills-list'])$(id).replaceChildren();$('project').replaceChildren(option('','All projects'));$('provider').replaceChildren(option('','All sources'));$('query').value='';$('token-value').textContent='';$('token-box').hidden=true;$('token-note').hidden=true;$('app').hidden=true;$('login').hidden=false;currentSession=null;nextSessions=null;nextMessages=null;$('sessions').replaceChildren();$('reader').replaceChildren();overview=null;$('attention-count').hidden=true;}
+function signedOut(){sessionEpoch++;listEpoch++;readerEpoch++;for(const id of ['stats','providers','uploads','source-coverage','attention-items','projects-table','skills-list','mcp-credentials'])$(id).replaceChildren();$('project').replaceChildren(option('','All projects'));$('provider').replaceChildren(option('','All sources'));$('query').value='';$('token-value').textContent='';$('token-box').hidden=true;$('token-note').hidden=true;$('app').hidden=true;$('login').hidden=false;currentSession=null;nextSessions=null;nextMessages=null;$('sessions').replaceChildren();$('reader').replaceChildren();overview=null;$('attention-count').hidden=true;}
 async function api(path,options={}){const response=await fetch('/dashboard/'+path,{credentials:'same-origin',cache:'no-store',...options});if(response.status===401&&path!=='login'){signedOut();throw Error('Your session expired. Sign in with GitHub to continue.');}let data;try{data=await response.json();}catch{throw Error('The server returned an unreadable response.');}if(!response.ok){throw Error(data.error==='github_sign_in_not_configured'?'GitHub sign-in is not configured on this xtctx server yet.':data.error==='access_required'?'This account cannot view synced transcripts on this server.':data.error==='search_unavailable'?'Search is unavailable or busy. Try again shortly.':'Could not complete the request ('+(data.error||response.status)+').');}return data;}
 function option(value,text){const o=el('option',text);o.value=value;return o;}
 const sourceNames={'claude-code':'Claude Code','chatgpt-web':'ChatGPT web','claude-web':'Claude web','gemini-web':'Gemini web','antigravity':'Antigravity','codex':'Codex','hermes':'Hermes','hermes-main':'Hermes (main)','hermes-worker':'Hermes (worker)','cursor':'Cursor','copilot':'Copilot','copilot-cli':'Copilot CLI','opencode':'OpenCode','github':'GitHub'};
@@ -36,7 +36,8 @@ function renderAccountAndProjects(result,totalMessages){
  $('account-usage').textContent=format(totalMessages)+' message rows stored on this server';
  $('mint-token').disabled=result.access===false;
  const semanticOpt=$('mode').querySelector('option[value="semantic"]');
- if(semanticOpt)semanticOpt.textContent=result.semantic_search_available===false?'Semantic (worker not enabled)':'Semantic';
+ if(semanticOpt){semanticOpt.disabled=result.semantic_search_available===false;semanticOpt.textContent=result.semantic_search_available===false?'Semantic (disabled on this server)':'Semantic';}
+ if(result.semantic_search_available===false){if($('mode').value==='hybrid'||$('mode').value==='semantic')$('mode').value='keyword';if($('library-note'))$('library-note').textContent='Hosted archive · keyword search only (external embeddings disabled)';}else if($('library-note')){$('library-note').textContent='Hosted archive · hybrid search';}
 
  const rows=result.projects||[];
  $('projects-table').replaceChildren(...(rows.length?rows.map(p=>{
@@ -50,6 +51,38 @@ function renderAccountAndProjects(result,totalMessages){
  const skills=result.skills||[];
  $('skills-list').replaceChildren(...(skills.length?skills.map(s=>{const chip=el('span',undefined,'skill-chip');chip.append(el('span',s.name),el('strong',format(s.count)));return chip;}):[el('p','No skill invocations recorded in synced message metadata yet.','muted')]));
 }
+function renderMcpCredentials(credentials){
+ const box=$('mcp-credentials');if(!box)return;
+ if(!credentials||!credentials.length){box.replaceChildren(el('p','No MCP credentials issued yet.','muted'));return;}
+ const tbl=el('table');const thead=el('thead');const hr=el('tr');
+ for(const h of ['Client','Type','Projects','Status','Last used','Action'])hr.append(el('th',h));
+ thead.append(hr);const tbody=el('tbody');const now=Date.now();
+ for(const c of credentials){
+  const tr=el('tr');
+  const isExpired=!c.revoked_at&&Boolean(c.expires_at)&&Date.parse(c.expires_at)<=now;
+  const status=c.revoked_at?'Revoked ('+date(c.revoked_at)+')':isExpired?'Expired ('+date(c.expires_at)+')':'Active';
+  tr.append(el('td',c.label),el('td',c.kind==='oauth'?'OAuth':'Token'),el('td',(c.projects||[]).join(', ')||'None'),el('td',status),el('td',c.last_used_at?date(c.last_used_at):'Never'));
+  const act=el('td');
+  if(!c.revoked_at&&!isExpired){
+   const btn=el('button','Revoke','danger quiet');btn.type='button';
+   btn.addEventListener('click',async()=>{
+    if(!window.confirm('Revoke MCP access for "'+c.label+'"? Other clients and CLI sync stay active.'))return;
+    btn.disabled=true;error('');
+    try{await api('api/credentials?'+new URLSearchParams({id:c.id}),{method:'DELETE',headers:{Origin:window.location.origin}});await loadMcpCredentials();}
+    catch(e){error(e.message);btn.disabled=false;}
+   });
+   act.append(btn);
+  }else{act.append(el('span','—','muted'));}
+  tr.append(act);tbody.append(tr);
+ }
+ tbl.append(thead,tbody);box.replaceChildren(tbl);
+}
+async function loadMcpCredentials(){
+ const box=$('mcp-credentials');if(!box)return;
+ if(overview&&overview.access===false){box.replaceChildren(el('p','Account access required to manage MCP credentials.','muted'));return;}
+ try{const data=await api('api/credentials');renderMcpCredentials(data.credentials||[]);}
+ catch(e){box.replaceChildren(el('p','Could not load MCP credentials.','muted'));}
+}
 async function refresh(){const epoch=sessionEpoch;const result=await api('api/overview');if(epoch!==sessionEpoch)return;overview=result;attention(coverageRows(overview));$('login').hidden=true;$('app').hidden=false;$('account').textContent=overview.username;$('updated').textContent='Checked '+new Date().toLocaleTimeString();
  const providers=overview.providers||[],uploads=overview.uploads||[],totalMessages=providers.reduce((n,p)=>n+p.message_rows,0);
  $('stats').replaceChildren(...[[providers.reduce((n,p)=>n+p.sessions,0),'Stored sessions'],[totalMessages,'Message rows · includes revisions'],[new Set(uploads.map(p=>p.repo_url)).size,'Synced projects']].map(([n,label])=>{const d=el('div',undefined,'stat');d.append(el('strong',format(n)),el('span',label));return d;}));
@@ -59,6 +92,7 @@ async function refresh(){const epoch=sessionEpoch;const result=await api('api/ov
  const selected=$('project').value;$('project').replaceChildren(option('','All projects'));const projects=new Map(uploads.map(p=>[p.repo_url,p.project_name]));for(const p of result.projects||[])if(p.repo_url&&p.repo_url!=='(no repo)'&&!projects.has(p.repo_url))projects.set(p.repo_url,p.repo_url);for(const [id,name]of projects)$('project').append(option(id,projectName(name)));if(projects.has(selected))$('project').value=selected;
  const provider=$('provider').value;$('provider').replaceChildren(option('','All sources'),...providers.map(p=>option(p.tool,sourceName(p.tool))));$('provider').value=provider;
  renderAccountAndProjects(overview,totalMessages);
+ void loadMcpCredentials();
  scopeLabel();if(view==='browse'||view==='search')if(overview.access!==false)await list(false);else{$('sessions').replaceChildren();$('list-status').textContent='This account cannot view synced sessions on this server.';}
 }
 function filters(){const p=new URLSearchParams();if($('project').value)p.set('repo',$('project').value);return p;}
@@ -66,7 +100,7 @@ async function list(append=false){const epoch=++listEpoch;scopeLabel();error('')
  const p=filters();let data;
  if(view==='search'){
   const q=$('query').value.trim();if(!q){$('list-status').textContent='Enter a query to search your archive.';return;}
-  p.set('q',q);p.set('mode',$('mode').value);data=await api('api/search?'+p);if(epoch!==listEpoch)return;
+  data=await api('api/search',{method:'POST',headers:{'Content-Type':'application/json',Origin:window.location.origin},body:JSON.stringify({query:q,mode:$('mode').value,repo:$('project').value||undefined,limit:25})});if(epoch!==listEpoch)return;
   const c=data.coverage;$('search-status').hidden=false;$('search-status').textContent='Requested: '+$('mode').value+' · Using: '+data.effective_mode+(c?' · '+format(c.indexed_messages)+' / '+format(c.total_messages)+' messages semantically indexed'+(c.partial?' · Partial coverage':''):'')+(data.fallback?' · '+data.fallback:'');nextSessions=null;
  }else{if($('provider').value)p.set('tool',$('provider').value);p.set('offset',String(append?nextSessions||0:0));data=await api('api/sessions?'+p);if(epoch!==listEpoch)return;nextSessions=data.next;}
  const rows=view==='search'?data.matches||[]:data.sessions||[];if(!append)$('sessions').replaceChildren();
@@ -98,7 +132,7 @@ $('delete-account-btn').addEventListener('click',async()=>{
 for(const button of document.querySelectorAll('[data-view]'))button.addEventListener('click',()=>changeView(button.dataset.view));
 $('filters').addEventListener('submit',event=>{event.preventDefault();clearReader();view=$('query').value.trim()?'search':'browse';list(false);});
 $('query').addEventListener('input',scopeLabel);
-$('clear-filters').addEventListener('click',()=>{$('query').value='';$('project').value='';$('provider').value='';$('mode').value='hybrid';clearReader();changeView('browse');});
+$('clear-filters').addEventListener('click',()=>{$('query').value='';$('project').value='';$('provider').value='';$('mode').value=overview?.semantic_search_available===false?'keyword':'hybrid';clearReader();changeView('browse');});
 $('back-to-results').addEventListener('click',()=>{document.querySelector('.workspace').classList.remove('reader-open');$('sessions').querySelector('[aria-pressed="true"]')?.focus();});
 $('more-sessions').addEventListener('click',()=>list(true));
 $('refresh').addEventListener('click',()=>refresh().catch(e=>error(e.message)));

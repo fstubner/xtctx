@@ -10,8 +10,9 @@ import { hostname } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { EnvCredentialsRefusedError, NoSyncServerError, saveCredentials, type SyncCredentials } from "@xtctx/sync/client";
-import { setOptedIn } from "@xtctx/sync/consent";
-import { CloudAuthError, NotOptedInError, runDiffSync } from "@xtctx/sync/diff-sync";
+import { isOptedIn, setOptedIn } from "@xtctx/sync/consent";
+import { CloudAuthError, NotOptedInError, previewDiffSync, runDiffSync } from "@xtctx/sync/diff-sync";
+import { formatSyncPreview } from "../../src/cli/sync.js";
 import { accountKey, acquireUploadLock, readAccountState, updateAccountState } from "@xtctx/sync/state";
 import { UPLOAD_LIMITS } from "@xtctx/sync/upload-format";
 import { editIndex, fakeCloud, localId, sandbox, seedIndex } from "./helpers";
@@ -435,5 +436,86 @@ describe("one uploader per project", () => {
     const [a, b] = await Promise.all([runDiffSync({ projectDir: box.project }), runDiffSync({ projectDir: box.project })]);
     expect([a.busy, b.busy].filter(Boolean)).toHaveLength(1);
     expect(cloud.stored()).toHaveLength(2);
+  });
+});
+
+describe("sync preview (--dry-run)", () => {
+  let box: ReturnType<typeof sandbox>;
+  let cloud: ReturnType<typeof fakeCloud>;
+  beforeEach(() => {
+    box = sandbox();
+    cloud = fakeCloud();
+    vi.stubGlobal("fetch", cloud.fetch);
+  });
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    box.cleanup();
+  });
+
+  it("previews sessions, counts, and redactions without uploading, advancing state, opting in, or printing raw text/secrets", async () => {
+    const fakeSecret = ["ghp", "_1234567890abcdefghijklmnopqrstuvwx"].join("");
+    const rawPhrase = "PROPRIETARY_NEEDLE_NEVER_PRINT_IN_PREVIEW";
+    seedIndex(box.project, 2, {
+      content: (i) => `${rawPhrase} msg ${i} with ${fakeSecret}`,
+    });
+
+    const preview = await previewDiffSync({ projectDir: box.project });
+    expect(preview.optedIn).toBe(false);
+    expect(preview.loggedIn).toBe(false);
+    expect(preview.indexPresent).toBe(true);
+    expect(preview.totals.sessionCount).toBe(1);
+    expect(preview.totals.messageCount).toBe(2);
+    expect(preview.totals.estimatedBytes).toBeGreaterThan(0);
+    expect(preview.totals.totalRedacted).toBe(2);
+    expect(preview.totals.redactionCounts).toEqual({ github_token: 2 });
+
+    const rendered = formatSyncPreview(preview);
+    expect(rendered).toContain("Opt-in:   OFF");
+    expect(rendered).toContain("github_token=2");
+    expect(rendered).toContain("can miss");
+    expect(rendered).not.toContain(rawPhrase);
+    expect(rendered).not.toContain(fakeSecret);
+
+    // Zero network calls, zero state files, and project remains NOT opted in.
+    expect(cloud.requests).toEqual([]);
+    expect(await isOptedIn(box.project)).toBe(false);
+    expect(existsSync(join(box.home, ".xtctx", "sync"))).toBe(false);
+  });
+
+  it("matches runDiffSync selection/redaction totals (including redactPii and skipped messages) and stays offline on env credential mismatch", async () => {
+    const fakeSecret = ["ghp", "_1234567890abcdefghijklmnopqrstuvwx"].join("");
+    mkdirSync(join(box.project, ".xtctx"), { recursive: true });
+    writeFileSync(join(box.project, ".xtctx", "config.yaml"), "sync:\n  redactPii: true\n");
+    seedIndex(box.project, 3, {
+      content: (i) => `contact alice${i}@example.com with ${fakeSecret}`,
+    });
+
+    await saveCredentials(creds("github:1"));
+    await updateAccountState(box.project, accountKey("github:1", "https://sync.test"), (s) => ({
+      ...s,
+      skipped: [{ sessionRef: "claude-code:s1", messageId: localId(1), reason: "too_large", at: "2026-10-01T00:00:00.000Z" }],
+    }));
+
+    // Env override without XTCTX_ALLOW_ENV_CREDENTIALS=1 warns without crashing or hitting the network.
+    vi.stubEnv("XTCTX_TOKEN", "other.tok.val");
+    vi.stubEnv("XTCTX_SYNC_URL", "https://other.test");
+    const preview = await previewDiffSync({ projectDir: box.project });
+    expect(preview.accountWarning).toMatch(/Refusing to upload/i);
+    expect(preview.piiRedactionEnabled).toBe(true);
+    expect(preview.totals.messageCount).toBe(2);
+    expect(preview.totals.redactionCounts).toEqual({ github_token: 2, email: 2 });
+    expect(preview.totals.totalRedacted).toBe(4);
+    expect(formatSyncPreview(preview)).toContain("Warning:");
+    expect(cloud.requests).toEqual([]);
+    expect(await isOptedIn(box.project)).toBe(false);
+
+    // Clear env override and run actual upload: counts match preview exactly.
+    vi.stubEnv("XTCTX_TOKEN", "");
+    vi.stubEnv("XTCTX_SYNC_URL", "");
+    await setOptedIn(box.project, true);
+    const uploaded = await runDiffSync({ projectDir: box.project });
+    expect(uploaded.sessionCount).toBe(preview.totals.sessionCount);
+    expect(uploaded.syncedCount).toBe(preview.totals.messageCount);
+    expect(uploaded.redactedCount).toBe(preview.totals.totalRedacted);
   });
 });

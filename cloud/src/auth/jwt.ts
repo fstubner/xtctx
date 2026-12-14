@@ -1,7 +1,7 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
 import type { AuthUser, CloudContext } from "../types.js";
 import { SCOPE_ACCOUNT_DELETE, SCOPE_READ, SCOPE_SYNC_WRITE } from "../types.js";
-import { getAccountState } from "../db/queries.js";
+import { getAccountState, resolveActiveMcpCredential } from "../db/queries.js";
 
 /** A CLI login lasts a month. */
 export const CLI_TOKEN_TTL_SECONDS = 60 * 60 * 24 * 30;
@@ -55,7 +55,14 @@ export async function createJwt(
 
 export async function mintToken(
   ctx: Pick<CloudContext, "publicUrl" | "jwtSecret">,
-  claims: { userId: string; username: string; deviceId?: string; epoch: number; scopes: string[] },
+  claims: {
+    userId: string;
+    username: string;
+    deviceId?: string;
+    credentialId?: string;
+    epoch: number;
+    scopes: string[];
+  },
   ttlSeconds: number,
 ): Promise<string> {
   const audiences = [mcpResource(ctx)];
@@ -69,6 +76,7 @@ export async function mintToken(
       sub: claims.userId,
       username: claims.username,
       device_id: claims.deviceId,
+      ...(claims.credentialId ? { jti: claims.credentialId } : {}),
       ver: claims.epoch,
       scope: claims.scopes.join(" "),
     },
@@ -81,6 +89,7 @@ export interface VerifiedToken extends AuthUser {
   epoch: number;
   scopes: string[];
   audiences: string[];
+  jti?: string;
 }
 
 export async function verifyJwt(token: string, secret: string): Promise<VerifiedToken | null> {
@@ -108,6 +117,7 @@ export async function verifyJwt(token: string, secret: string): Promise<Verified
       userId: payload.sub,
       username: String(payload.username ?? ""),
       deviceId: typeof payload.device_id === "string" ? payload.device_id : undefined,
+      jti: typeof payload.jti === "string" && payload.jti.length > 0 ? payload.jti : undefined,
       epoch: payload.ver,
       scopes: payload.scope.split(" ").filter(Boolean),
       audiences: payload.aud.filter((a): a is string => typeof a === "string"),
@@ -177,13 +187,44 @@ export async function verifyBearer(
   return verified;
 }
 
+export type McpAuthResult =
+  | { ok: true; token: VerifiedToken }
+  | { ok: false; reason: "invalid" | "project_scope_required" | "credential_revoked" };
+
+/**
+ * Authenticate an MCP Bearer token and fail closed unless it is bound to an
+ * active, unrevoked per-project `mcp_credentials` row with >= 1 granted repo.
+ */
+export async function authenticateMcpToken(
+  request: Request,
+  ctx: Pick<CloudContext, "pool" | "appRole" | "jwtSecret" | "allowedGithubIds" | "access" | "publicUrl">,
+): Promise<McpAuthResult> {
+  const verified = await authenticateToken(request, ctx, mcpResource(ctx));
+  if (!verified) return { ok: false, reason: "invalid" };
+  if (!verified.jti) return { ok: false, reason: "project_scope_required" };
+  const grant = await resolveActiveMcpCredential(ctx, verified.userId, verified.jti);
+  if (!grant || grant.grantedRepos.length === 0) return { ok: false, reason: "credential_revoked" };
+  return {
+    ok: true,
+    token: {
+      ...verified,
+      credentialId: grant.id,
+      allowedRepos: grant.grantedRepos,
+    },
+  };
+}
+
 export function bearerChallenge(
   ctx: Pick<CloudContext, "publicUrl">,
-  options: { mcp?: boolean; error?: "invalid_token" | "insufficient_scope"; scope?: string[] } = {},
+  options: { mcp?: boolean; error?: "invalid_token" | "insufficient_scope"; errorDescription?: string; scope?: string[] } = {},
 ): string {
   const parts = [`Bearer realm="xtctx-cloud"`];
   if (options.mcp) parts.push(`resource_metadata="${publicOrigin(ctx)}/.well-known/oauth-protected-resource/mcp"`);
   if (options.error) parts.push(`error="${options.error}"`);
+  if (options.errorDescription) {
+    const safeDesc = options.errorDescription.replace(/["\\\r\n\t\x00-\x1f\x7f]/g, " ").trim();
+    if (safeDesc) parts.push(`error_description="${safeDesc}"`);
+  }
   if (options.scope?.length) parts.push(`scope="${options.scope.join(" ")}"`);
   return parts.join(", ");
 }

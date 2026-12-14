@@ -8,7 +8,7 @@ import type { AccessExtension, CloudContext, DashboardAssets, UploadLimits } fro
 import { CLI_SCOPES, CLI_TOKEN_TTL_SECONDS, READ_TOKEN_TTL_SECONDS, mintToken } from "./auth/jwt.js";
 import { DEFAULT_UPLOAD_LIMITS } from "./db/ingest.js";
 import { createPool, runMigrations } from "./db/pool.js";
-import { bumpTokenEpoch, upsertUser } from "./db/queries.js";
+import { bumpTokenEpoch, createMcpCredential, normalizeGrantedRepos, upsertUser } from "./db/queries.js";
 import { createEmbedderFromEnv } from "./embedder.js";
 import { handleCloudRequest } from "./handler.js";
 import { drainEmbeddingQueue, runWorkerLoop } from "./worker-loop.js";
@@ -177,9 +177,30 @@ export async function runCli(options: CliOptions = {}): Promise<void> {
         }
         const username = get("--username") ?? id;
         const epoch = await upsertUser(ctx, userId, username);
+        let credentialId: string | undefined;
+        if (role === "reader") {
+          const repos: string[] = [];
+          for (let i = 0; i < options.length; i++) {
+            if (options[i] === "--repo" && options[i + 1]) {
+              repos.push(options[i + 1]);
+            }
+          }
+          const granted = normalizeGrantedRepos(repos);
+          if (granted.length === 0) {
+            throw new Error("--repo <repo_url> is required at least once for --role reader");
+          }
+          const cred = await createMcpCredential(ctx, {
+            userId,
+            kind: "token",
+            label: get("--label") ?? "CLI Reader Token",
+            grantedRepos: granted,
+            expiresAt: new Date(Date.now() + READ_TOKEN_TTL_SECONDS * 1000),
+          });
+          credentialId = cred.id;
+        }
         const token = await mintToken(
           ctx,
-          { userId, username, epoch, scopes: role === "reader" ? ["read"] : CLI_SCOPES },
+          { userId, username, credentialId, epoch, scopes: role === "reader" ? ["read"] : CLI_SCOPES },
           role === "reader" ? READ_TOKEN_TTL_SECONDS : CLI_TOKEN_TTL_SECONDS,
         );
         const resolved = resolve(output);

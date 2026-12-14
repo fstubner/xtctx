@@ -113,6 +113,88 @@ describe("dashboard GitHub auth, assets, projects/skills, and session delete", (
     expect((await call(ctx, `/dashboard/api/sessions?session=${encodeURIComponent(ref)}`, { method: "DELETE", headers: { Cookie: c1, Origin: ctx.publicUrl } })).status).toBe(200);
     expect((await pool.query("SELECT COUNT(*)::int AS n FROM messages WHERE session_ref = $1", [ref])).rows[0].n).toBe(0);
   });
+
+  it("handles dashboard search via POST body only, rejects GET without echoing, and never logs query terms", async () => {
+    const ctx = createTestContext(pool);
+    const t1 = await mintFixtureToken(ctx, "1");
+    const needle = "SENSITIVE_DECISION_NEEDLE_8421";
+    await post(
+      ctx,
+      t1,
+      upload([session({ sourceSessionId: "s-search" }, [message(0, { content: `We decided ${needle} today` })])]),
+    );
+    const c1 = await dashboardCookie(ctx, "1");
+
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => undefined);
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+
+    const getRes = await call(ctx, `/dashboard/api/search?q=${encodeURIComponent(needle)}`, {
+      method: "GET",
+      headers: { Cookie: c1 },
+    });
+    expect(getRes.status).toBe(405);
+    expect(await getRes.text()).not.toContain(needle);
+
+    const postRes = await call(ctx, "/dashboard/api/search", {
+      method: "POST",
+      headers: { Cookie: c1, Origin: ctx.publicUrl, "Content-Type": "application/json" },
+      body: JSON.stringify({ query: needle, mode: "keyword" }),
+    });
+    expect(postRes.status).toBe(200);
+    const body = (await postRes.json()) as { matches: Array<{ excerpt: string }> };
+    expect(body.matches).toHaveLength(1);
+    expect(body.matches[0].excerpt).toContain(needle);
+
+    const logged = [...logSpy.mock.calls, ...errSpy.mock.calls].flat().join(" ");
+    expect(logged).not.toContain(needle);
+  });
+
+  it("lists and individually revokes MCP credentials via dashboard API with tenant and origin checks", async () => {
+    const ctx = createTestContext(pool);
+    const t1 = await mintFixtureToken(ctx, "1");
+    const c1 = await dashboardCookie(ctx, "1");
+    const c2 = await dashboardCookie(ctx, "2");
+
+    const tok1 = (await (
+      await call(ctx, "/api/tokens", {
+        method: "POST",
+        token: t1,
+        body: JSON.stringify({ projects: ["github.com/u1/a"], label: "Client One" }),
+      })
+    ).json()) as { id: string; token: string };
+    const tok2 = (await (
+      await call(ctx, "/api/tokens", {
+        method: "POST",
+        token: t1,
+        body: JSON.stringify({ projects: ["github.com/u1/b"], label: "Client Two" }),
+      })
+    ).json()) as { id: string; token: string };
+
+    const list1 = await call(ctx, "/dashboard/api/credentials", { headers: { Cookie: c1 } });
+    expect(list1.status).toBe(200);
+    expect(((await list1.json()) as { credentials: unknown[] }).credentials).toHaveLength(2);
+
+    const list2 = await call(ctx, "/dashboard/api/credentials", { headers: { Cookie: c2 } });
+    expect(list2.status).toBe(200);
+    expect(((await list2.json()) as { credentials: unknown[] }).credentials).toHaveLength(0);
+
+    // Missing Origin is refused (403); User 2 cannot revoke User 1's credential (404).
+    expect((await call(ctx, `/dashboard/api/credentials?id=${encodeURIComponent(tok1.id)}`, { method: "DELETE", headers: { Cookie: c1 } })).status).toBe(403);
+    expect((await call(ctx, `/dashboard/api/credentials?id=${encodeURIComponent(tok1.id)}`, { method: "DELETE", headers: { Cookie: c2, Origin: ctx.publicUrl } })).status).toBe(404);
+
+    // User 1 revokes only Client One; Client Two and CLI sync stay active.
+    const rev = await call(ctx, `/dashboard/api/credentials?id=${encodeURIComponent(tok1.id)}`, {
+      method: "DELETE",
+      headers: { Cookie: c1, Origin: ctx.publicUrl },
+    });
+    expect(rev.status).toBe(200);
+    const rpc = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "xtctx_cloud_status", arguments: {} } });
+    const res1 = await call(ctx, "/mcp", { method: "POST", token: tok1.token, body: rpc });
+    expect(res1.status).toBe(401);
+    expect(await res1.json()).toMatchObject({ error: "credential_revoked" });
+    expect((await call(ctx, "/mcp", { method: "POST", token: tok2.token, body: rpc })).status).toBe(200);
+    expect((await call(ctx, "/api/sync-capabilities", { method: "GET", token: t1 })).status).toBe(200);
+  });
 });
 
 describe("allowlist-only default", () => {

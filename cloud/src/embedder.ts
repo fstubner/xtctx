@@ -156,7 +156,7 @@ export class OpenAICompatibleEmbedder implements Embedder {
 }
 
 export function createEmbedderFromEnv(env: Record<string, string | undefined>): Embedder | null {
-  const provider = (env.EMBEDDING_PROVIDER ?? "local").trim().toLowerCase();
+  const provider = (env.EMBEDDING_PROVIDER ?? "none").trim().toLowerCase();
   if (provider === "none" || provider === "off" || provider === "disabled") {
     return null;
   }

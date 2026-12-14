@@ -4,10 +4,10 @@ import { fileURLToPath } from "node:url";
 import { expect, vi } from "vitest";
 import type { Pool } from "pg";
 import type { CloudContext, Embedder } from "../../src/types.js";
-import { CLI_SCOPES, mintToken } from "../../src/auth/jwt.js";
+import { CLI_SCOPES, READ_TOKEN_TTL_SECONDS, mintToken } from "../../src/auth/jwt.js";
 import { DEFAULT_UPLOAD_LIMITS } from "../../src/db/ingest.js";
 import { createPool, runMigrations } from "../../src/db/pool.js";
-import { upsertUser } from "../../src/db/queries.js";
+import { createMcpCredential, upsertUser } from "../../src/db/queries.js";
 import { handleCloudRequest } from "../../src/handler.js";
 
 export const PUBLIC_URL = "https://mcp.test";
@@ -48,7 +48,7 @@ export async function createPgTestHarness(): Promise<{
   const reset = async () => {
     await pool.query(
       `TRUNCATE users, token_epochs, oauth_clients, oauth_pending_auth, oauth_codes,
-       oauth_refresh_tokens, devices, sessions, session_projects, messages,
+       oauth_refresh_tokens, mcp_credentials, devices, sessions, session_projects, messages,
        message_chunks, embedding_jobs, uploads, source_coverage,
        coverage_evidence RESTART IDENTITY CASCADE`,
     );
@@ -182,6 +182,29 @@ export async function mintFixtureToken(
   const userId = `github:${id}`;
   const epoch = await upsertUser(ctx, userId, `user${id}`);
   return mintToken(ctx, { userId, username: `user${id}`, deviceId, epoch, scopes }, 3600);
+}
+
+export async function mintMcpToken(
+  ctx: CloudContext,
+  id = "1",
+  projects = ["github.com/a/b"],
+  label = "Fixture MCP Token",
+): Promise<{ token: string; credentialId: string }> {
+  const userId = `github:${id}`;
+  const epoch = await upsertUser(ctx, userId, `user${id}`);
+  const cred = await createMcpCredential(ctx, {
+    userId,
+    kind: "token",
+    label,
+    grantedRepos: projects,
+    expiresAt: new Date(Date.now() + READ_TOKEN_TTL_SECONDS * 1000),
+  });
+  const token = await mintToken(
+    ctx,
+    { userId, username: `user${id}`, credentialId: cred.id, epoch, scopes: ["read"] },
+    READ_TOKEN_TTL_SECONDS,
+  );
+  return { token, credentialId: cred.id };
 }
 
 export const hex = (n: number) => n.toString(16).padStart(16, "0");

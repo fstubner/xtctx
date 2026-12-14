@@ -15,6 +15,7 @@ const TENANT_TABLES = [
   "uploads",
   "source_coverage",
   "coverage_evidence",
+  "mcp_credentials",
 ] as const;
 
 export function assertSqlIdentifier(value: string, label: string): void {

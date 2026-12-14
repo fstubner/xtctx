@@ -49,8 +49,9 @@ describe("chunkText & reciprocalRankFusion", () => {
 
 describe("createEmbedderFromEnv", () => {
   it("supports none, local defaults, and validates openai responses", async () => {
+    expect(createEmbedderFromEnv({})).toBeNull();
     expect(createEmbedderFromEnv({ EMBEDDING_PROVIDER: "none" })).toBeNull();
-    expect(createEmbedderFromEnv({})).toMatchObject({
+    expect(createEmbedderFromEnv({ EMBEDDING_PROVIDER: "local" })).toMatchObject({
       provider: "local",
       model: "Xenova/bge-small-en-v1.5",
       dimensions: 384,

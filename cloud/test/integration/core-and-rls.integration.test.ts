@@ -15,6 +15,7 @@ import {
   login,
   message,
   mintFixtureToken,
+  mintMcpToken,
   post,
   session,
   stubGitHub,
@@ -150,13 +151,18 @@ describe("server configuration, health, CORS, and allowlist", () => {
 
     vi.unstubAllGlobals();
     const token = await login(ctx, 1);
+    const mcp = (await mintMcpToken(ctx, "1", ["github.com/a/b"])).token;
+    // CLI token without credentialId (jti) is rejected on /mcp (fail closed).
     expect(
       (await call(ctx, "/mcp", { method: "POST", token, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }) })).status,
+    ).toBe(401);
+    expect(
+      (await call(ctx, "/mcp", { method: "POST", token: mcp, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }) })).status,
     ).toBe(200);
 
     ctx.allowedGithubIds = "2";
     expect(
-      (await call(ctx, "/mcp", { method: "POST", token, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }) })).status,
+      (await call(ctx, "/mcp", { method: "POST", token: mcp, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }) })).status,
     ).toBe(401);
   });
 });
@@ -203,7 +209,8 @@ describe("ingest, keepIds, session_projects, NUL/Unicode preservation, and revoc
     const content = `${"猫😀".repeat(4000)}\0after-tail Ω`;
     expect((await post(ctx, token, upload([session({}, [message(0, { content })])]))).status).toBe(200);
 
-    const detail = await callTool(ctx, token, "xtctx_cloud_session_detail", {
+    const mcpToken = (await mintMcpToken(ctx, "1", ["github.com/a/b"])).token;
+    const detail = await callTool(ctx, mcpToken, "xtctx_cloud_session_detail", {
       session_ref: "github:1:claude-code:s1",
       format: "json",
     });
@@ -243,11 +250,13 @@ describe("ingest, keepIds, session_projects, NUL/Unicode preservation, and revoc
     expect((await pool.query("SELECT epoch FROM token_epochs WHERE user_id = 'github:1'")).rows[0].epoch).toBe(1);
 
     const freshToken = await login(ctx, 1);
+    const freshMcp = (await mintMcpToken(ctx, "1", ["github.com/a/b"])).token;
     expect((await call(ctx, "/mcp", { method: "POST", token: oldToken, body: '{"jsonrpc":"2.0","id":1,"method":"ping"}' })).status).toBe(401);
-    expect((await call(ctx, "/mcp", { method: "POST", token: freshToken, body: '{"jsonrpc":"2.0","id":1,"method":"ping"}' })).status).toBe(200);
+    expect((await call(ctx, "/mcp", { method: "POST", token: freshMcp, body: '{"jsonrpc":"2.0","id":1,"method":"ping"}' })).status).toBe(200);
 
     await bumpTokenEpoch(ctx, "github:1");
-    expect((await call(ctx, "/mcp", { method: "POST", token: freshToken, body: '{"jsonrpc":"2.0","id":1,"method":"ping"}' })).status).toBe(401);
+    expect((await call(ctx, "/mcp", { method: "POST", token: freshMcp, body: '{"jsonrpc":"2.0","id":1,"method":"ping"}' })).status).toBe(401);
+    expect((await call(ctx, "/api/sync-capabilities", { method: "GET", token: freshToken })).status).toBe(401);
   });
 
   it("handles v1/v2 coverage clocks idempotently and removes them on account deletion", async () => {

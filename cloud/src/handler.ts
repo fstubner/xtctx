@@ -3,6 +3,7 @@ import { SCOPE_ACCOUNT_DELETE, SCOPE_READ, SCOPE_SYNC_WRITE } from "./types.js";
 import {
   READ_TOKEN_TTL_SECONDS,
   apiAudience,
+  authenticateMcpToken,
   authenticateToken,
   bearerChallenge,
   isAllowedUser,
@@ -25,7 +26,15 @@ import {
 import { handleCoverage } from "./coverage.js";
 import { DASHBOARD_STATE_COOKIE, handleDashboard, handleDashboardCallback } from "./dashboard.js";
 import { ingestUpload, parseUpload } from "./db/ingest.js";
-import { bumpTokenEpoch, deleteUserData, getUserMessageCount } from "./db/queries.js";
+import {
+  bumpTokenEpoch,
+  createMcpCredential,
+  deleteUserData,
+  getUserMessageCount,
+  listMcpCredentials,
+  normalizeGrantedRepos,
+  revokeMcpCredential,
+} from "./db/queries.js";
 import { LEGACY_VERSIONS, MODERN_VERSIONS, handleMcpPost } from "./mcp.js";
 import { SERVER_VERSION } from "./version.js";
 import { drainEmbeddingQueue } from "./worker-loop.js";
@@ -209,14 +218,64 @@ async function routeCloudRequest(request: Request, ctx: CloudContext): Promise<R
     userId: v.userId,
     username: v.username,
     deviceId: v.deviceId,
+    credentialId: v.credentialId,
+    allowedRepos: v.allowedRepos,
   });
 
   if (url.pathname === "/mcp") {
     if (request.method !== "POST") {
       return new Response(null, { status: 405, headers: { ...cors, Allow: "POST" } });
     }
-    const auth = await requireToken(mcpResource(ctx), SCOPE_READ, { mcp: true });
-    if (auth instanceof Response) return auth;
+    const authResult = await authenticateMcpToken(request, ctx);
+    if (!authResult.ok) {
+      if (authResult.reason === "project_scope_required") {
+        return json(
+          {
+            error: "project_scope_required",
+            error_description:
+              "MCP credentials require explicit project access. Reconnect via OAuth or create a scoped token with `xtctx sync token --repo <repo>`.",
+          },
+          401,
+          {
+            "WWW-Authenticate": bearerChallenge(ctx, {
+              mcp: true,
+              error: "invalid_token",
+              errorDescription: "MCP credentials require explicit project access. Reconnect via OAuth or run xtctx sync token.",
+            }),
+          },
+        );
+      }
+      if (authResult.reason === "credential_revoked") {
+        return json(
+          {
+            error: "credential_revoked",
+            error_description:
+              "This MCP credential has been revoked or expired. Reconnect via OAuth or create a new token with `xtctx sync token`.",
+          },
+          401,
+          {
+            "WWW-Authenticate": bearerChallenge(ctx, {
+              mcp: true,
+              error: "invalid_token",
+              errorDescription: "This MCP credential was revoked or expired. Reconnect via OAuth or run xtctx sync token.",
+            }),
+          },
+        );
+      }
+      return json({ error: "unauthorized" }, 401, {
+        "WWW-Authenticate": bearerChallenge(ctx, { mcp: true, error: "invalid_token" }),
+      });
+    }
+    const auth = authResult.token;
+    if (!auth.scopes.includes(SCOPE_READ)) {
+      return json({ error: "insufficient_scope", scope: SCOPE_READ }, 403, {
+        "WWW-Authenticate": bearerChallenge(ctx, {
+          mcp: true,
+          error: "insufficient_scope",
+          scope: [SCOPE_READ],
+        }),
+      });
+    }
     const body = await readBodyCapped(request, MAX_MCP_BODY_BYTES);
     if (body === null) return json({ error: "body_too_large" }, 413);
     const response = await handleMcpPost(ctx, asUser(auth), request, body);
@@ -244,17 +303,63 @@ async function routeCloudRequest(request: Request, ctx: CloudContext): Promise<R
   if (url.pathname === "/api/tokens" && request.method === "POST") {
     const auth = await requireToken(apiAudience(ctx), SCOPE_SYNC_WRITE);
     if (auth instanceof Response) return auth;
+    const rawBody = await readBodyCapped(request, 32 * 1024);
+    if (rawBody === null) return json({ error: "body_too_large" }, 413);
+    let parsed: { projects?: unknown; label?: unknown };
+    try {
+      parsed = (rawBody.trim() ? JSON.parse(rawBody) : {}) as { projects?: unknown; label?: unknown };
+    } catch {
+      return json({ error: "invalid_request", detail: "body is not JSON" }, 400);
+    }
+    const projects = normalizeGrantedRepos(parsed.projects);
+    if (projects.length === 0) {
+      return json({ error: "projects_required", detail: "Select at least one project to grant." }, 400);
+    }
+    const label = typeof parsed.label === "string" && parsed.label.trim() ? parsed.label.trim() : "MCP Read Token";
+    const expiresAt = new Date(Date.now() + READ_TOKEN_TTL_SECONDS * 1000);
+    const cred = await createMcpCredential(ctx, {
+      userId: auth.userId,
+      kind: "token",
+      label,
+      grantedRepos: projects,
+      expiresAt,
+    });
     const token = await mintToken(
       ctx,
-      { userId: auth.userId, username: auth.username, epoch: auth.epoch, scopes: [SCOPE_READ] },
+      {
+        userId: auth.userId,
+        username: auth.username,
+        credentialId: cred.id,
+        epoch: auth.epoch,
+        scopes: [SCOPE_READ],
+      },
       READ_TOKEN_TTL_SECONDS,
     );
     return json({
+      id: cred.id,
+      label: cred.label,
+      projects: cred.projects,
       token,
       scope: SCOPE_READ,
       mcp_url: mcpResource(ctx),
-      expires_at: new Date(Date.now() + READ_TOKEN_TTL_SECONDS * 1000).toISOString(),
+      expires_at: expiresAt.toISOString(),
     });
+  }
+
+  if (url.pathname === "/api/credentials" && request.method === "GET") {
+    const auth = await requireToken(apiAudience(ctx), SCOPE_SYNC_WRITE);
+    if (auth instanceof Response) return auth;
+    return json({ credentials: await listMcpCredentials(ctx, auth.userId) });
+  }
+
+  if (url.pathname.startsWith("/api/credentials/") && request.method === "DELETE") {
+    const auth = await requireToken(apiAudience(ctx), SCOPE_SYNC_WRITE);
+    if (auth instanceof Response) return auth;
+    const id = decodeURIComponent(url.pathname.slice("/api/credentials/".length));
+    if (!id || id.length > 128) return json({ error: "invalid_credential" }, 400);
+    const revoked = await revokeMcpCredential(ctx, auth.userId, id);
+    if (!revoked) return json({ error: "not_found" }, 404);
+    return json({ revoked: true, id });
   }
 
   if (url.pathname === "/api/sync-capabilities" && request.method === "GET") {
