@@ -320,3 +320,40 @@ describe("access extension seam", () => {
     expect(calls).toEqual(["delete:github:999", "delete:github:999", "delete:github:999"]);
   });
 });
+
+it("creates and revokes a no-store scoped dashboard credential without uploading rights", async () => {
+  const ctx = createTestContext(pool);
+  const c1 = await dashboardCookie(ctx, "1");
+  const c2 = await dashboardCookie(ctx, "2");
+  const uploader = await mintFixtureToken(ctx, "1");
+  const other = await mintFixtureToken(ctx, "2");
+  const alpha = { repoUrl: "github.com/user1/alpha", name: "alpha" };
+  const beta = { repoUrl: "github.com/user2/beta", name: "beta" };
+  expect((await post(ctx, uploader, upload([session({}, [message(0, { content: "orchid" })])], { project: alpha }))).status).toBe(200);
+  expect((await post(ctx, other, upload([session({}, [message(0, { content: "telescope" })])], { project: beta }))).status).toBe(200);
+  const create = (projects: string[], origin?: string) => call(ctx, "/dashboard/api/credentials", {
+    method: "POST",
+    headers: { Cookie: c1, ...(origin ? { Origin: origin } : {}) },
+    body: JSON.stringify({ label: "My reader", projects }),
+  });
+  expect((await create([alpha.repoUrl])).status).toBe(403);
+  expect((await create([], ctx.publicUrl)).status).toBe(400);
+  expect(await (await create([beta.repoUrl], ctx.publicUrl)).json()).toEqual({ error: "unknown_project" });
+  expect((await create([alpha.repoUrl, alpha.repoUrl], ctx.publicUrl)).status).toBe(400);
+  const minted = await create([alpha.repoUrl], ctx.publicUrl);
+  expect(minted.status).toBe(201);
+  expect(minted.headers.get("Cache-Control")).toContain("no-store");
+  const { id, token, projects, endpoint, expires_in } = await minted.json() as { id: string; token: string; projects: string[]; endpoint: string; expires_in: number };
+  expect(projects).toEqual([alpha.repoUrl]); expect(endpoint).toBe(ctx.publicUrl + "/mcp"); expect(expires_in).toBe(90 * 86400);
+  const body = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "xtctx_cloud_recent_sessions", arguments: {} } });
+  const result = await call(ctx, "/mcp", { method: "POST", token, body });
+  expect(result.status).toBe(200);
+  const text = await result.text();
+  expect(text).toContain(alpha.repoUrl); expect(text).not.toContain(beta.repoUrl);
+  expect((await post(ctx, token, upload([]))).status).toBe(401);
+  const p = "/dashboard/api/credentials?id=" + encodeURIComponent(id);
+  expect((await call(ctx, p, { method: "DELETE", headers: { Cookie: c2, Origin: ctx.publicUrl } })).status).toBe(404);
+  expect((await call(ctx, p, { method: "DELETE", headers: { Cookie: c1, Origin: ctx.publicUrl } })).status).toBe(200);
+  expect((await call(ctx, "/mcp", { method: "POST", token, body })).status).toBe(401);
+  expect((await call(ctx, "/api/sync-capabilities", { token: uploader })).status).toBe(200);
+});

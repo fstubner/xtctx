@@ -4,14 +4,14 @@ const format=n=>Number(n||0).toLocaleString();
 const date=s=>s?new Date(s).toLocaleString():"Not reported";
 function el(tag,text,cls){const n=document.createElement(tag);if(text!==undefined)n.textContent=text;if(cls)n.className=cls;return n;}
 function error(message){$('error').textContent=message;$('error').hidden=!message;}
-function signedOut(){sessionEpoch++;listEpoch++;readerEpoch++;for(const id of ['stats','providers','uploads','source-coverage','attention-items','projects-table','skills-list','mcp-credentials'])$(id).replaceChildren();$('project').replaceChildren(option('','All projects'));$('provider').replaceChildren(option('','All sources'));$('query').value='';$('token-value').textContent='';$('token-box').hidden=true;$('token-note').hidden=true;$('app').hidden=true;$('login').hidden=false;currentSession=null;nextSessions=null;nextMessages=null;$('sessions').replaceChildren();$('reader').replaceChildren();overview=null;$('attention-count').hidden=true;}
+function signedOut(){hideMcpToken();$('mcp-label').value='';$('mcp-projects').replaceChildren();$('mcp-status').textContent='';if($('revoke-dialog').open)$('revoke-dialog').close('cancel');sessionEpoch++;listEpoch++;readerEpoch++;for(const id of ['stats','providers','uploads','source-coverage','attention-items','projects-table','skills-list','mcp-credentials'])$(id).replaceChildren();$('project').replaceChildren(option('','All projects'));$('provider').replaceChildren(option('','All sources'));$('query').value='';$('token-value').textContent='';$('token-box').hidden=true;$('token-note').hidden=true;$('app').hidden=true;$('login').hidden=false;currentSession=null;nextSessions=null;nextMessages=null;$('sessions').replaceChildren();$('reader').replaceChildren();overview=null;$('attention-count').hidden=true;}
 async function api(path,options={}){const response=await fetch('/dashboard/'+path,{credentials:'same-origin',cache:'no-store',...options});if(response.status===401&&path!=='login'){signedOut();throw Error('Your session expired. Sign in with GitHub to continue.');}let data;try{data=await response.json();}catch{throw Error('The server returned an unreadable response.');}if(!response.ok){throw Error(data.error==='github_sign_in_not_configured'?'GitHub sign-in is not configured on this xtctx server yet.':data.error==='access_required'?'This account cannot view synced transcripts on this server.':data.error==='search_unavailable'?'Search is unavailable or busy. Try again shortly.':'Could not complete the request ('+(data.error||response.status)+').');}return data;}
 function option(value,text){const o=el('option',text);o.value=value;return o;}
 const sourceNames={'claude-code':'Claude Code','chatgpt-web':'ChatGPT web','claude-web':'Claude web','gemini-web':'Gemini web','antigravity':'Antigravity','codex':'Codex','hermes':'Hermes','hermes-main':'Hermes (main)','hermes-worker':'Hermes (worker)','cursor':'Cursor','copilot':'Copilot','copilot-cli':'Copilot CLI','opencode':'OpenCode','github':'GitHub'};
 const sourceName=tool=>sourceNames[tool]||tool;
 const projectName=name=>['local-session-archive','web-history','xtctx-local-session-archive','xtctx-hermes-history'].includes(name)?name+' (archive)':name;
 const evidenceLabel=value=>({not_checked:'Not checked',not_detected:'Store not detected',inaccessible:'Inaccessible',unsupported:'Unsupported',detected:'Store detected'}[value]||value);
-function scopeLabel(){const selected=id=>$(id).selectedOptions[0]?.textContent||'';const search=$('query').value.trim();$('active-scope').textContent=selected('project')+' · '+(search?'All sources searched':selected('provider'))+(search?' · '+$('mode').value+' search':'');$('provider').disabled=Boolean(search);$('provider').title=search?'Source filtering is available while browsing. Search currently spans all sources in the selected project.':'';}
+function scopeLabel(){const selected=id=>$(id).selectedOptions[0]?.textContent||'';const search=$('query').value.trim();$('active-scope').textContent=selected('project')+' · '+(search?'All sources searched':selected('provider'))+(search?' · '+$('mode').value+' search':'');$('provider-label').hidden=Boolean(search);$('provider').disabled=Boolean(search);}
 function clearReader(){for(const row of $('sessions').children)row.setAttribute('aria-pressed','false');currentSession=null;nextMessages=null;readerEpoch++;document.querySelector('.workspace').classList.remove('reader-open');$('reader').replaceChildren();const box=el('div',undefined,'reader-empty');box.append(el('div','↳','empty-symbol'),el('p','YOUR NEXT THREAD','eyebrow'),el('h2','A conversation worth returning to.'),el('p','Choose a result to read the original messages. Source details and saved revisions stay close by.'));$('reader').append(box);}
 function coverageRows(result){
  const rows=new Map();const key=(d,s,c='main')=>d+'|'+s+'|'+c;
@@ -43,10 +43,10 @@ function renderAccountAndProjects(result,totalMessages){
  $('projects-table').replaceChildren(...(rows.length?rows.map(p=>{
   const tr=el('tr');const tdProj=el('td');
   const jump=el('button',projectName(p.repo_url),'link-btn');jump.type='button';
-  jump.addEventListener('click',()=>{if(p.repo_url!=='(no repo)')$('project').value=p.repo_url;changeView('browse');});
-  tdProj.append(jump);tr.append(tdProj,el('td',format(p.sessions)),el('td',format(p.messages)),el('td',format(p.github_items)),el('td',(p.tools||'').split(',').filter(Boolean).map(sourceName).join(', ')||'Unknown'),el('td',date(p.last_activity)));
+  jump.addEventListener('click',()=>{$('query').value='';$('provider').value='';$('project').value=p.repo_url==='(no repo)'?'':p.repo_url;clearReader();changeView('browse');});
+  tdProj.append(jump);tr.append(tdProj,el('td',format(p.sessions)),el('td',format(p.messages)),el('td',(p.tools||'').split(',').filter(Boolean).map(sourceName).join(', ')||'Unknown'),el('td',date(p.last_activity)));
   return tr;
- }):[(()=>{const tr=el('tr');const td=el('td','No synced projects yet.');td.colSpan=6;tr.append(td);return tr;})()]));
+ }):[(()=>{const tr=el('tr');const td=el('td','No synced projects yet.');td.colSpan=5;tr.append(td);return tr;})()]));
 
  const skills=result.skills||[];
  $('skills-list').replaceChildren(...(skills.length?skills.map(s=>{const chip=el('span',undefined,'skill-chip');chip.append(el('span',s.name),el('strong',format(s.count)));return chip;}):[el('p','No skill invocations recorded in synced message metadata yet.','muted')]));
@@ -66,17 +66,20 @@ function renderMcpCredentials(credentials){
   if(!c.revoked_at&&!isExpired){
    const btn=el('button','Revoke','danger quiet');btn.type='button';
    btn.addEventListener('click',async()=>{
-    if(!window.confirm('Revoke MCP access for "'+c.label+'"? Other clients and CLI sync stay active.'))return;
-    btn.disabled=true;error('');
-    try{await api('api/credentials?'+new URLSearchParams({id:c.id}),{method:'DELETE',headers:{Origin:window.location.origin}});await loadMcpCredentials();}
-    catch(e){error(e.message);btn.disabled=false;}
+    if(!await confirmRevoke(c))return;
+    btn.disabled=true;error('');$('mcp-status').textContent='';
+    try{await api('api/credentials?'+new URLSearchParams({id:c.id}),{method:'DELETE',headers:{Origin:window.location.origin}});await loadMcpCredentials();$('mcp-status').textContent='Revoked access for '+c.label+'.';$('mcp-clients-title').focus();}
+    catch(e){error(e.message);btn.disabled=false;btn.focus();}
    });
-   act.append(btn);
+   btn.setAttribute('aria-label','Revoke access for '+c.label);act.append(btn);
   }else{act.append(el('span','—','muted'));}
   tr.append(act);tbody.append(tr);
  }
  tbl.append(thead,tbody);box.replaceChildren(tbl);
 }
+function hideMcpToken(){$('mcp-token-value').textContent='';$('mcp-token-box').hidden=true;$('mcp-token-note').textContent='';$('mcp-token-note').hidden=true;}
+function confirmRevoke(c){const dialog=$('revoke-dialog');$('revoke-description').textContent=c.label+' will no longer read '+(c.projects||[]).join(', ')+'.';dialog.returnValue='cancel';return new Promise(resolve=>{dialog.addEventListener('close',()=>resolve(dialog.returnValue==='confirm'),{once:true});dialog.showModal();});}
+function renderMcpProjectChoices(result){const box=$('mcp-projects');const checked=new Set([...box.querySelectorAll('input:checked')].map(n=>n.value));const projects=(result.projects||[]).filter(p=>p.repo_url&&p.repo_url!=='(no repo)');$('mcp-endpoint').textContent=window.location.origin+'/mcp';$('mint-mcp-token').disabled=!projects.length||result.access===false;box.replaceChildren(...(projects.length?projects.map(p=>{const label=el('label',undefined,'mcp-project-option');const input=el('input');input.type='checkbox';input.name='mcp-project';input.value=p.repo_url;input.checked=checked.has(p.repo_url);label.append(input,document.createTextNode(projectName(p.repo_url)));return label;}):[el('p','No synced projects yet. Preview a project with xtctx sync --dry-run, then opt it in to sync before connecting a reader.','muted')]));}
 async function loadMcpCredentials(){
  const box=$('mcp-credentials');if(!box)return;
  if(overview&&overview.access===false){box.replaceChildren(el('p','Account access required to manage MCP credentials.','muted'));return;}
@@ -91,7 +94,7 @@ async function refresh(){const epoch=sessionEpoch;const result=await api('api/ov
 
  const selected=$('project').value;$('project').replaceChildren(option('','All projects'));const projects=new Map(uploads.map(p=>[p.repo_url,p.project_name]));for(const p of result.projects||[])if(p.repo_url&&p.repo_url!=='(no repo)'&&!projects.has(p.repo_url))projects.set(p.repo_url,p.repo_url);for(const [id,name]of projects)$('project').append(option(id,projectName(name)));if(projects.has(selected))$('project').value=selected;
  const provider=$('provider').value;$('provider').replaceChildren(option('','All sources'),...providers.map(p=>option(p.tool,sourceName(p.tool))));$('provider').value=provider;
- renderAccountAndProjects(overview,totalMessages);
+ renderAccountAndProjects(overview,totalMessages);renderMcpProjectChoices(overview);
  void loadMcpCredentials();
  scopeLabel();if(view==='browse'||view==='search')if(overview.access!==false)await list(false);else{$('sessions').replaceChildren();$('list-status').textContent='This account cannot view synced sessions on this server.';}
 }
@@ -105,7 +108,7 @@ async function list(append=false){const epoch=++listEpoch;scopeLabel();error('')
  }else{if($('provider').value)p.set('tool',$('provider').value);p.set('offset',String(append?nextSessions||0:0));data=await api('api/sessions?'+p);if(epoch!==listEpoch)return;nextSessions=data.next;}
  const rows=view==='search'?data.matches||[]:data.sessions||[];if(!append)$('sessions').replaceChildren();
  for(const row of rows){const b=el('button',undefined,'session-row');b.type='button';b.setAttribute('aria-pressed','false');b.append(el('strong',(row.display_preview||row.excerpt||sourceName(row.tool)+' session').slice(0,160)),el('span',sourceName(row.tool)+' · '+(projectName(overview.uploads.find(p=>p.repo_url===row.repo_url)?.project_name||row.repo_url))+' · '+date(row.last_activity_at||row.timestamp),'muted'));if(row.excerpt)b.append(el('span',row.excerpt,'snippet'));b.addEventListener('click',()=>{for(const n of $('sessions').children)n.setAttribute('aria-pressed','false');b.setAttribute('aria-pressed','true');openSession(row.session_ref,false,row.message_id);});$('sessions').append(b);}
- $('list-status').textContent=rows.length?format($('sessions').children.length)+(view==='search'?' matches':' sessions shown'):'No matching conversations.';$('more-sessions').hidden=nextSessions===null;
+ $('list-status').textContent=rows.length?format($('sessions').children.length)+(view==='search'?($('sessions').children.length===1?' match':' matches'):($('sessions').children.length===1?' session shown':' sessions shown')):'No matching conversations.';$('more-sessions').hidden=nextSessions===null;
  }catch(e){if(epoch===listEpoch){error(e.message);$('list-status').textContent='Could not load this view.';}}finally{$('apply').disabled=false;}}
 function metadataRows(entries){const dl=el('dl',undefined,'metadata-grid');for(const [label,value]of entries){if(value===undefined||value===null||value==='')continue;dl.append(el('dt',label),el('dd',String(value)));}return dl;}
 function sessionMetadata(s){const details=el('details');details.append(el('summary','Conversation metadata'),metadataRows([['Source',sourceName(s.tool)],['Project',s.repo_url],['First message',date(s.started_at)],['Last activity',date(s.last_activity_at)],['Archive updated',date(s.updated_at)],['Branch',s.git_branch],['Commit',s.git_commit],['Session reference',s.session_ref]]));return details;}
@@ -120,7 +123,11 @@ async function openSession(ref,append=false,focusMessage){const epoch=++readerEp
  if(nextMessages!==null){const more=el('button','More messages','quiet');more.dataset.moreMessages='true';more.addEventListener('click',()=>openSession(ref,true));$('reader').append(more);}
  if(focusMessage){const target=$('message-'+focusMessage);if(target)target.scrollIntoView({block:'nearest'});else $('reader').prepend(el('p','This match is later in the session. Load more messages to reach it.','notice'));}
  }catch(e){error(e.message);}}
-function changeView(next){view=next==='overview'?'overview':next==='projects'?'projects':($('query').value.trim()?'search':'browse');const active=view==='search'?'browse':view;for(const button of document.querySelectorAll('[data-view]')){if(button.dataset.view===active)button.setAttribute('aria-current','page');else button.removeAttribute('aria-current');}$('overview').hidden=view!=='overview';$('projects-view').hidden=view!=='projects';$('library').hidden=view==='overview'||view==='projects';$('search-status').hidden=true;if(view==='browse'||view==='search')if(overview?.access!==false)list(false);}
+function changeView(next){view=['overview','projects','connections'].includes(next)?next:($('query').value.trim()?'search':'browse');const active=view==='search'?'browse':view;for(const button of document.querySelectorAll('[data-view]')){if(button.dataset.view===active)button.setAttribute('aria-current','page');else button.removeAttribute('aria-current');}$('overview').hidden=view!=='overview';$('projects-view').hidden=view!=='projects';$('connections').hidden=view!=='connections';$('library').hidden=['overview','projects','connections'].includes(view);if(view!=='connections')hideMcpToken();$('search-status').hidden=true;if(view==='browse'||view==='search')if(overview?.access!==false)list(false);}
+$('mcp-clients-title').tabIndex=-1;
+$('mcp-setup-form').addEventListener('submit',async event=>{event.preventDefault();const epoch=sessionEpoch;const btn=$('mint-mcp-token');const projects=[...$('mcp-projects').querySelectorAll('input:checked')].map(n=>n.value);const label=$('mcp-label').value.trim();error('');hideMcpToken();if(!label||!projects.length){$('mcp-status').textContent='Enter a client name and select at least one synced project.';return;}if(projects.length>50){$('mcp-status').textContent='Select no more than 50 projects for this token.';return;}btn.disabled=true;try{const result=await api('api/credentials',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({projects,label})});if(epoch!==sessionEpoch||view!=='connections')return;$('mcp-token-value').textContent=result.token;$('mcp-token-box').hidden=false;$('mcp-token-note').textContent='Shown once. In your client, set the Authorization header to Bearer followed by this token. Keep it private.';$('mcp-token-note').hidden=false;await loadMcpCredentials();}catch(e){if(epoch===sessionEpoch)error(e.message);}finally{btn.disabled=false;}});
+$('hide-mcp-token').addEventListener('click',hideMcpToken);
+$('copy-mcp-token').addEventListener('click',async()=>{try{await navigator.clipboard.writeText($('mcp-token-value').textContent||'');$('mcp-status').textContent='MCP token copied.';}catch{$('mcp-status').textContent='Could not copy. Select the token manually.';}});
 $('mint-token').addEventListener('click',async()=>{const btn=$('mint-token');btn.disabled=true;error('');try{const res=await api('api/tokens',{method:'POST',headers:{Origin:window.location.origin}});$('token-value').textContent=res.token;$('token-box').hidden=false;$('token-note').hidden=false;}catch(e){error(e.message);}finally{btn.disabled=false;}});
 $('copy-token').addEventListener('click',async()=>{try{await navigator.clipboard.writeText($('token-value').textContent||'');$('copy-token').textContent='Copied';setTimeout(()=>{$('copy-token').textContent='Copy';},1500);}catch{error('Copy failed; select the token manually.');}});
 $('delete-account-btn').addEventListener('click',async()=>{

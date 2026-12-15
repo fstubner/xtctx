@@ -3,6 +3,7 @@ import { SCOPE_READ, SCOPE_SYNC_WRITE } from "./types.js";
 import {
   CLI_TOKEN_TTL_SECONDS,
   DASHBOARD_SYNC_SCOPES,
+  READ_TOKEN_TTL_SECONDS,
   createJwt,
   hasActiveAccess,
   isAllowedUser,
@@ -19,6 +20,7 @@ import {
   s256,
 } from "./auth/github.js";
 import {
+  createMcpCredential,
   deleteSession,
   deleteUserData,
   getAccountState,
@@ -28,6 +30,7 @@ import {
   getOverviewRollups,
   getUploadStatus,
   listMcpCredentials,
+  normalizeGrantedRepos,
   revokeMcpCredential,
   upsertUser,
 } from "./db/queries.js";
@@ -250,8 +253,9 @@ export async function handleDashboard(
   if (path === "/dashboard/api/account" && request.method !== "DELETE") {
     return json({ error: "method_not_allowed" }, 405, { Allow: "DELETE" });
   }
-  if (!isPostRoute && !(isDeleteRoute && request.method === "DELETE") && request.method !== "GET") {
-    return json({ error: "method_not_allowed" }, 405, { Allow: isDeleteRoute ? "GET, DELETE" : "GET" });
+  const isCredentialPost = path === "/dashboard/api/credentials" && request.method === "POST";
+  if (!isPostRoute && !isCredentialPost && !(isDeleteRoute && request.method === "DELETE") && request.method !== "GET") {
+    return json({ error: "method_not_allowed" }, 405, { Allow: path === "/dashboard/api/credentials" ? "GET, POST, DELETE" : isDeleteRoute ? "GET, DELETE" : "GET" });
   }
 
   const user = await dashboardUser();
@@ -294,6 +298,31 @@ export async function handleDashboard(
     }
 
     if (path === "/dashboard/api/credentials") {
+      if (request.method === "POST") {
+        const raw = await readBodyCapped(request, 32 * 1024);
+        if (raw === null) return json({ error: "invalid_credential" }, 400);
+        let body: Record<string, unknown>;
+        try {
+          const parsed = JSON.parse(raw);
+          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error();
+          body = parsed as Record<string, unknown>;
+        } catch { return json({ error: "invalid_credential" }, 400); }
+        const label = typeof body.label === "string" ? body.label.trim() : "";
+        const selected = normalizeGrantedRepos(body.projects);
+        if (!selected.length) return json({ error: "projects_required" }, 400);
+        if (!Array.isArray(body.projects) || selected.length !== body.projects.length || !label || label.length > 120) {
+          return json({ error: "invalid_credential" }, 400);
+        }
+        const { projects } = await getOverviewRollups(ctx, user.userId);
+        const known = new Set(projects.map((p) => p.repo_url).filter((repo) => repo && repo !== "(no repo)"));
+        if (selected.some((repo) => !known.has(repo))) return json({ error: "unknown_project" }, 400);
+        const expiresAt = new Date(Date.now() + READ_TOKEN_TTL_SECONDS * 1000);
+        const credential = await createMcpCredential(ctx, { userId: user.userId, kind: "token", label, grantedRepos: selected, expiresAt });
+        const issued = await mintToken(ctx, {
+          userId: user.userId, username: user.username, epoch: user.epoch, credentialId: credential.id, scopes: [SCOPE_READ],
+        }, READ_TOKEN_TTL_SECONDS);
+        return json({ id: credential.id, token: issued, projects: selected, expires_in: READ_TOKEN_TTL_SECONDS, endpoint: mcpResource(ctx) }, 201);
+      }
       if (request.method === "DELETE") {
         if (request.headers.get("origin") !== url.origin) return json({ error: "origin_required" }, 403);
         const id = url.searchParams.get("id")?.trim();

@@ -382,7 +382,7 @@ function renderConsentPage(
 ${loopbackWarn}
 ${errorBanner}
 <p>Select which projects this client may read. It will <strong>only</strong> see the checked projects, and will not be able to upload, change, or delete anything:</p>
-<p class="muted" style="color:var(--muted);font-size:.9em">For selected projects, this client can read redacted synced transcripts, session metadata, and search results across your devices. Access refreshes for up to 30 days and can be revoked individually at any time from the dashboard or with <code>xtctx sync revoke</code>.</p>
+<p class="muted" style="color:var(--muted);font-size:.9em">Nothing on your computer is uploaded by granting access. For selected projects, this client can read already-synced redacted transcripts, session metadata, and search results. Access can refresh for up to 30 days. Revoke this client under Connections in the dashboard or with <code>xtctx sync revoke</code>.</p>
 <form method="post" action="/authorize" style="display:block">
   <input type="hidden" name="handle" value="${escapeHtml(handle)}">
   <div style="margin:.75rem 0">${projectList}</div>
