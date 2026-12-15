@@ -237,20 +237,29 @@ export async function main(argv = process.argv): Promise<void> {
 
   program
     .command("sync")
-    .argument("[action]", "enable, disable or status for this project; device [name]; token; omit to upload once")
-    .argument("[value]", "the new name, for `sync device <name>`")
+    .argument("[action]", "enable, disable, status, or preview for this project; device [name]; token; credentials; revoke <id>; omit to upload once")
+    .argument("[value]", "the new name (for `sync device`) or credential id (for `sync revoke`)")
     .option("-p, --project <path>", "Project root (defaults to cwd)")
     .option("-w, --watch", "Keep uploading every few seconds until interrupted", false)
-    .description("Cloud sync: choose whether this project uploads, or upload now")
-    .action(async (action: string | undefined, value: string | undefined, options: { project?: string; watch?: boolean }) => {
-      const globalOptions = program.opts<{ project?: string }>();
-      const projectDir = options.project ?? globalOptions.project;
-      if (action) {
-        await runSyncSetting(action, { projectDir, value });
-      } else {
-        await runSync({ projectDir, watch: options.watch });
-      }
-    });
+    .option("--dry-run", "Preview what would be uploaded without sending data or changing state", false)
+    .option("--repo <repo...>", "Grant only these repo IDs when minting a read-only token (defaults to current project)")
+    .option("--label <name>", "Label for a minted read-only MCP token")
+    .description("Cloud sync: choose whether this project uploads, preview, or upload now")
+    .action(
+      async (
+        action: string | undefined,
+        value: string | undefined,
+        options: { project?: string; watch?: boolean; dryRun?: boolean; repo?: string[]; label?: string },
+      ) => {
+        const globalOptions = program.opts<{ project?: string }>();
+        const projectDir = options.project ?? globalOptions.project;
+        if (action) {
+          await runSyncSetting(action, { projectDir, value, repos: options.repo, label: options.label });
+        } else {
+          await runSync({ projectDir, watch: options.watch, dryRun: options.dryRun });
+        }
+      },
+    );
 
   program.command("coverage").description("Measure source inventory without rewriting transcripts; upload only with --upload")
     .option("-p, --project <path>","Explicit opted-in archive")

@@ -1,10 +1,12 @@
 import type { CloudContext } from "../types.js";
+import { resolveEffectiveRepos } from "./queries.js";
 import { withUserDb } from "./pool.js";
 
 export interface SearchOptions {
   query: string;
   mode: string;
   repoUrl?: string;
+  allowedRepos?: readonly string[];
   limit: number;
 }
 
@@ -94,6 +96,20 @@ export async function searchMessages(
     throw new Error("Query must contain searchable words");
   }
 
+  const effectiveRepos = resolveEffectiveRepos(options.allowedRepos, options.repoUrl);
+  if (effectiveRepos && effectiveRepos.length === 0) {
+    return {
+      requested_mode: options.mode,
+      effective_mode: ctx.embedder && options.mode !== "keyword" ? (options.mode === "hybrid" && terms.length > 0 ? "hybrid" : "semantic") : "keyword",
+      semantic_ready: Boolean(ctx.embedder),
+      fallback:
+        !ctx.embedder && options.mode === "hybrid"
+          ? "Keyword search only (embeddings are disabled on this server)"
+          : null,
+      matches: [],
+    };
+  }
+
   const lexicalLimit = options.mode === "hybrid" ? 50 : options.limit;
 
   const lexicalMatches: SearchMatch[] =
@@ -101,10 +117,21 @@ export async function searchMessages(
       ? await withUserDb(ctx, userId, async (client) => {
           const tsQueryText = terms.join(" ");
           const params: unknown[] = [tsQueryText, userId];
+          let repoSelect = "s.repo_url";
           let repoFilter = "";
-          if (options.repoUrl) {
-            params.push(options.repoUrl);
-            repoFilter = `AND (s.repo_url = $${params.length} OR EXISTS (SELECT 1 FROM session_projects p WHERE p.session_ref = s.session_ref AND p.repo_url = $${params.length}))`;
+          if (effectiveRepos) {
+            params.push(effectiveRepos);
+            const rp = `$${params.length}::text[]`;
+            repoSelect = `CASE
+              WHEN s.repo_url = ANY(${rp}) THEN s.repo_url
+              ELSE COALESCE(
+                (SELECT p.repo_url FROM session_projects p
+                 WHERE p.session_ref = s.session_ref AND p.user_id = s.user_id AND p.repo_url = ANY(${rp})
+                 ORDER BY p.repo_url ASC LIMIT 1),
+                s.repo_url
+              )
+            END AS repo_url`;
+            repoFilter = `AND (s.repo_url = ANY(${rp}) OR EXISTS (SELECT 1 FROM session_projects p WHERE p.session_ref = s.session_ref AND p.user_id = s.user_id AND p.repo_url = ANY(${rp})))`;
           }
           params.push(lexicalLimit);
 
@@ -119,7 +146,7 @@ export async function searchMessages(
             content_bytes: Buffer;
           }>(
             `SELECT m.id AS message_id, m.session_ref, m.message_index, m.timestamp, m.role,
-                    s.repo_url, s.tool, m.content_bytes
+                    ${repoSelect}, s.tool, m.content_bytes
              FROM messages m
              JOIN sessions s ON s.session_ref = m.session_ref
              CROSS JOIN plainto_tsquery('simple', $1) q
@@ -166,10 +193,21 @@ export async function searchMessages(
         await client.query("SET LOCAL hnsw.ef_search = 80");
 
         const params: unknown[] = [vecLiteral, userId, model];
+        let repoSelect = "s.repo_url";
         let repoFilter = "";
-        if (options.repoUrl) {
-          params.push(options.repoUrl);
-          repoFilter = `AND (s.repo_url = $${params.length} OR EXISTS (SELECT 1 FROM session_projects p WHERE p.session_ref = s.session_ref AND p.repo_url = $${params.length}))`;
+        if (effectiveRepos) {
+          params.push(effectiveRepos);
+          const rp = `$${params.length}::text[]`;
+          repoSelect = `CASE
+            WHEN s.repo_url = ANY(${rp}) THEN s.repo_url
+            ELSE COALESCE(
+              (SELECT p.repo_url FROM session_projects p
+               WHERE p.session_ref = s.session_ref AND p.user_id = s.user_id AND p.repo_url = ANY(${rp})
+               ORDER BY p.repo_url ASC LIMIT 1),
+              s.repo_url
+            )
+          END AS repo_url`;
+          repoFilter = `AND (s.repo_url = ANY(${rp}) OR EXISTS (SELECT 1 FROM session_projects p WHERE p.session_ref = s.session_ref AND p.user_id = s.user_id AND p.repo_url = ANY(${rp})))`;
         }
 
         // Over-fetch chunks cleanly before deduplicating by message_id.
@@ -185,7 +223,7 @@ export async function searchMessages(
           content_bytes: Buffer;
         }>(
           `SELECT m.id AS message_id, m.session_ref, m.message_index, m.timestamp, m.role,
-                  s.repo_url, s.tool, mc.chunk_start, m.content_bytes
+                  ${repoSelect}, s.tool, mc.chunk_start, m.content_bytes
            FROM message_chunks mc
            JOIN messages m ON m.id = mc.message_id
            JOIN sessions s ON s.session_ref = m.session_ref
@@ -201,9 +239,10 @@ export async function searchMessages(
 
         const covParams: unknown[] = [userId, model];
         let covRepoFilter = "";
-        if (options.repoUrl) {
-          covParams.push(options.repoUrl);
-          covRepoFilter = `AND (s.repo_url = $${covParams.length} OR EXISTS (SELECT 1 FROM session_projects p WHERE p.session_ref = s.session_ref AND p.repo_url = $${covParams.length}))`;
+        if (effectiveRepos) {
+          covParams.push(effectiveRepos);
+          const rp = `$${covParams.length}::text[]`;
+          covRepoFilter = `AND (s.repo_url = ANY(${rp}) OR EXISTS (SELECT 1 FROM session_projects p WHERE p.session_ref = s.session_ref AND p.user_id = s.user_id AND p.repo_url = ANY(${rp})))`;
         }
 
         const covRes = await client.query<{ total_messages: number; indexed_messages: number }>(
@@ -284,7 +323,10 @@ export async function searchMessages(
     requested_mode: options.mode,
     effective_mode: "keyword",
     semantic_ready: false,
-    fallback: options.mode === "hybrid" ? (fallback ?? "Semantic index not ready; lexical results only") : null,
+    fallback:
+      options.mode === "hybrid"
+        ? (fallback ?? "Keyword search only (embeddings are disabled on this server)")
+        : null,
     matches: lexicalMatches.slice(0, options.limit),
   };
 }

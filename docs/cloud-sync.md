@@ -58,12 +58,15 @@ If the server refuses one message as too large, that message is skipped from the
 
 | Command | What it does |
 |---|---|
-| `xtctx login --sync-url <url> [--device <name>]` | Sign in to your own server with GitHub (device code). The URL is required (or set `XTCTX_SYNC_URL`) and is saved with the login, so later commands need nothing extra. This login can read, upload and delete. |
+| `xtctx login --sync-url <url> [--device <name>]` | Sign in to your own server with GitHub (device code). The URL is required (or set `XTCTX_SYNC_URL`) and is saved with the login, so later commands need nothing extra. This login can upload, manage MCP credentials, and delete account data (MCP reads require a project-scoped credential). |
 | `xtctx sync enable` / `disable` | Choose whether this project uploads. |
 | `xtctx sync status` | Whether this project uploads, as whom, the last upload, the last failure, and skipped messages. `xtctx status` shows the same under `Cloud`. |
-| `xtctx sync` | Upload now. `--watch` repeats every 10 seconds. Exits non-zero on failure. |
+| `xtctx sync` | Upload now. `--dry-run` previews without uploading or changing state. `--watch` repeats every 10 seconds. |
+| `xtctx sync preview` | Alias for `xtctx sync --dry-run`: shows projects, sessions, counts, and redaction summary without uploading. |
 | `xtctx sync device [<name>]` | Show or set the name this device uploads as. |
-| `xtctx sync token` | Print a read-only token (valid 90 days) for an MCP client that cannot sign in by itself. |
+| `xtctx sync token [--repo <id>...] [--label <name>]` | Print a read-only token scoped to the specified repo IDs (defaults to the current project) for an MCP client without OAuth. |
+| `xtctx sync credentials` | List active and revoked read-only MCP credentials (both token and OAuth) with their granted projects. |
+| `xtctx sync revoke <id>` | Revoke one MCP credential without signing out other clients or the CLI. |
 | `xtctx logout` | Revoke every token and every client sign-in for your account, then forget the local login. |
 | `xtctx logout --delete-data` | Delete everything uploaded for your account, then log out. If the server no longer accepts your login it deletes nothing and says so; run `xtctx login` and try again. |
 
@@ -71,15 +74,16 @@ If the server refuses one message as too large, that message is skipped from the
 
 ## Reading it back
 
-Your server is an MCP server at `<your server's URL>/mcp`, for example `https://xtctx-sync.example.com/mcp`, with three tools, named so they cannot collide with the local server's when both are connected:
+Your server is an MCP server at `<your server's URL>/mcp`, for example `https://xtctx-sync.example.com/mcp`, with four tools scoped to the credential's granted projects, named so they cannot collide with the local server's when both are connected:
 
-- `xtctx_cloud_status`: when each of your devices last uploaded each project, and how many sessions it holds. Tells "synced, nothing new" from "never synced".
-- `xtctx_cloud_recent_sessions`: sessions from every device and every project, newest first; `repo_url` restricts it to one repository.
-- `xtctx_cloud_session_detail`: one session's messages in order, as `markdown` (default) or `json`.
+- `xtctx_cloud_status`: when each of your devices last uploaded each granted project, and how many sessions it holds. Tells "synced, nothing new" from "never synced".
+- `xtctx_cloud_recent_sessions`: sessions from every device within the credential's granted projects, newest first; `repo_url` narrows within those granted projects.
+- `xtctx_cloud_search_sessions`: searches uploaded transcript messages within the credential's granted projects (`keyword`, `semantic`, or `hybrid` when enabled), reporting any fallback or partial coverage.
+- `xtctx_cloud_session_detail`: one session's messages in order (within the credential's granted projects), as `markdown` (default) or `json`.
 
-**MCP clients sign in with OAuth.** Add the URL to the client, for Claude Code `claude mcp add --transport http xtctx-cloud https://xtctx-sync.example.com/mcp`, and it finds the sign-in itself, registers, and opens a browser where you approve it and sign in with GitHub. A client signed in this way can only read (scope `read`). Its access token lasts an hour and is refreshed for up to 30 days; it cannot upload or delete. Uploading and deleting need the CLI's own login.
+**MCP clients sign in with OAuth and select projects.** Add the URL to the client, for Claude Code `claude mcp add --transport http xtctx-cloud https://xtctx-sync.example.com/mcp`, and it opens a browser where you sign in with GitHub and choose which uploaded projects that client may read. A client signed in this way can only read (`scope: read`) the granted projects — omitting `repo_url` in a tool call never widens access. Its access token lasts an hour and is refreshed for up to 30 days; it cannot upload or delete, and can be revoked individually (`xtctx sync revoke <id>` or via the dashboard) without signing out other clients or the CLI.
 
-A client without OAuth support can send a token from `xtctx sync token` as an `Authorization: Bearer ...` header. It is read-only as well, and `xtctx logout` revokes it.
+A client without OAuth support can send a token from `xtctx sync token` (scoped to the current project or explicit `--repo` IDs) as an `Authorization: Bearer ...` header. Pre-patch unscoped MCP tokens and legacy OAuth grants without an explicit project grant are rejected (`401`) on `/mcp` and must be re-issued with explicit project selection.
 
 ## Server
 

@@ -3,6 +3,7 @@ import { SCOPE_READ, SCOPE_SYNC_WRITE } from "./types.js";
 import {
   CLI_TOKEN_TTL_SECONDS,
   DASHBOARD_SYNC_SCOPES,
+  READ_TOKEN_TTL_SECONDS,
   createJwt,
   hasActiveAccess,
   isAllowedUser,
@@ -19,6 +20,7 @@ import {
   s256,
 } from "./auth/github.js";
 import {
+  createMcpCredential,
   deleteSession,
   deleteUserData,
   getAccountState,
@@ -27,8 +29,12 @@ import {
   getDashboardTextPage,
   getOverviewRollups,
   getUploadStatus,
+  listMcpCredentials,
+  normalizeGrantedRepos,
+  revokeMcpCredential,
   upsertUser,
 } from "./db/queries.js";
+import { readBodyCapped } from "./handler.js";
 import { searchMessages } from "./db/search.js";
 
 const COOKIE = "xtctx_dashboard";
@@ -37,6 +43,7 @@ const COOKIE = "xtctx_dashboard";
 const DASHBOARD_API_PATHS = new Set([
   "/dashboard/api/overview",
   "/dashboard/api/tokens",
+  "/dashboard/api/credentials",
   "/dashboard/api/account",
   "/dashboard/api/sessions",
   "/dashboard/api/messages",
@@ -234,8 +241,11 @@ export async function handleDashboard(
     return handled ?? json({ error: "not_found" }, 404);
   }
 
-  const isPostRoute = path === "/dashboard/api/tokens";
-  const isDeleteRoute = path === "/dashboard/api/sessions" || path === "/dashboard/api/account";
+  const isPostRoute = path === "/dashboard/api/tokens" || path === "/dashboard/api/search";
+  const isDeleteRoute =
+    path === "/dashboard/api/sessions" ||
+    path === "/dashboard/api/account" ||
+    path === "/dashboard/api/credentials";
 
   if (isPostRoute && request.method !== "POST") {
     return json({ error: "method_not_allowed" }, 405, { Allow: "POST" });
@@ -243,8 +253,9 @@ export async function handleDashboard(
   if (path === "/dashboard/api/account" && request.method !== "DELETE") {
     return json({ error: "method_not_allowed" }, 405, { Allow: "DELETE" });
   }
-  if (!isPostRoute && !(isDeleteRoute && request.method === "DELETE") && request.method !== "GET") {
-    return json({ error: "method_not_allowed" }, 405, { Allow: isDeleteRoute ? "GET, DELETE" : "GET" });
+  const isCredentialPost = path === "/dashboard/api/credentials" && request.method === "POST";
+  if (!isPostRoute && !isCredentialPost && !(isDeleteRoute && request.method === "DELETE") && request.method !== "GET") {
+    return json({ error: "method_not_allowed" }, 405, { Allow: path === "/dashboard/api/credentials" ? "GET, POST, DELETE" : isDeleteRoute ? "GET, DELETE" : "GET" });
   }
 
   const user = await dashboardUser();
@@ -284,6 +295,43 @@ export async function handleDashboard(
         scopes: DASHBOARD_SYNC_SCOPES,
         expires_in: CLI_TOKEN_TTL_SECONDS,
       });
+    }
+
+    if (path === "/dashboard/api/credentials") {
+      if (request.method === "POST") {
+        const raw = await readBodyCapped(request, 32 * 1024);
+        if (raw === null) return json({ error: "invalid_credential" }, 400);
+        let body: Record<string, unknown>;
+        try {
+          const parsed = JSON.parse(raw);
+          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error();
+          body = parsed as Record<string, unknown>;
+        } catch { return json({ error: "invalid_credential" }, 400); }
+        const label = typeof body.label === "string" ? body.label.trim() : "";
+        const selected = normalizeGrantedRepos(body.projects);
+        if (!selected.length) return json({ error: "projects_required" }, 400);
+        if (!Array.isArray(body.projects) || selected.length !== body.projects.length || !label || label.length > 120) {
+          return json({ error: "invalid_credential" }, 400);
+        }
+        const { projects } = await getOverviewRollups(ctx, user.userId);
+        const known = new Set(projects.map((p) => p.repo_url).filter((repo) => repo && repo !== "(no repo)"));
+        if (selected.some((repo) => !known.has(repo))) return json({ error: "unknown_project" }, 400);
+        const expiresAt = new Date(Date.now() + READ_TOKEN_TTL_SECONDS * 1000);
+        const credential = await createMcpCredential(ctx, { userId: user.userId, kind: "token", label, grantedRepos: selected, expiresAt });
+        const issued = await mintToken(ctx, {
+          userId: user.userId, username: user.username, epoch: user.epoch, credentialId: credential.id, scopes: [SCOPE_READ],
+        }, READ_TOKEN_TTL_SECONDS);
+        return json({ id: credential.id, token: issued, projects: selected, expires_in: READ_TOKEN_TTL_SECONDS, endpoint: mcpResource(ctx) }, 201);
+      }
+      if (request.method === "DELETE") {
+        if (request.headers.get("origin") !== url.origin) return json({ error: "origin_required" }, 403);
+        const id = url.searchParams.get("id")?.trim();
+        if (!id || id.length > 128) return json({ error: "invalid_credential" }, 400);
+        const revoked = await revokeMcpCredential(ctx, user.userId, id);
+        if (!revoked) return json({ error: "not_found" }, 404);
+        return json({ revoked: true, id });
+      }
+      return json({ credentials: await listMcpCredentials(ctx, user.userId) });
     }
 
     if (path === "/dashboard/api/sessions" && request.method === "DELETE") {
@@ -344,13 +392,33 @@ export async function handleDashboard(
     }
 
     if (path === "/dashboard/api/search") {
-      const query = url.searchParams.get("q")?.trim();
-      const mode = url.searchParams.get("mode") ?? "hybrid";
-      if (!query || query.length > 1000 || !["keyword", "semantic", "hybrid"].includes(mode)) {
+      const rawBody = await readBodyCapped(request, 8192);
+      if (rawBody === null) return json({ error: "invalid_search" }, 400);
+      let body: Record<string, unknown>;
+      try {
+        const parsed = JSON.parse(rawBody || "{}");
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error();
+        body = parsed as Record<string, unknown>;
+      } catch {
+        return json({ error: "invalid_search" }, 400);
+      }
+      const query = typeof body.query === "string" ? body.query.trim() : "";
+      const mode = typeof body.mode === "string" ? body.mode : "hybrid";
+      const bodyRepo = typeof body.repo === "string" && body.repo.trim() ? body.repo.trim() : undefined;
+      const limit =
+        typeof body.limit === "number" && Number.isInteger(body.limit) && body.limit >= 1 && body.limit <= 25
+          ? body.limit
+          : 25;
+      if (
+        !query ||
+        query.length > 1000 ||
+        !["keyword", "semantic", "hybrid"].includes(mode) ||
+        (bodyRepo && bodyRepo.length > 512)
+      ) {
         return json({ error: "invalid_search" }, 400);
       }
       try {
-        return json(await searchMessages(ctx, user.userId, { query, mode, repoUrl: repo, limit: 25 }));
+        return json(await searchMessages(ctx, user.userId, { query, mode, repoUrl: bodyRepo ?? repo, limit }));
       } catch {
         return json({ error: "search_unavailable" }, 503);
       }

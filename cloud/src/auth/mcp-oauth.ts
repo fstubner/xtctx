@@ -1,7 +1,13 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import type { CloudContext } from "../types.js";
 import { SCOPE_READ } from "../types.js";
-import { upsertUser } from "../db/queries.js";
+import {
+  createMcpCredential,
+  listUserProjects,
+  normalizeGrantedRepos,
+  resolveActiveMcpCredential,
+  upsertUser,
+} from "../db/queries.js";
 import { withSystemDb } from "../db/pool.js";
 import {
   GITHUB_CALLBACK_PATH,
@@ -32,16 +38,25 @@ interface OAuthClientInfo {
   clientSecretHash?: string | null;
 }
 
-interface PendingConsentPayload {
+interface PendingOAuthRequest {
   clientId: string;
+  clientName: string;
+  clientDomain?: string;
   redirectUri: string;
   state: string | null;
   codeChallenge: string;
   resource: string;
 }
 
-interface PendingGithubPayload extends PendingConsentPayload {
+interface PendingGithubPayload extends PendingOAuthRequest {
   verifier: string;
+}
+
+interface PendingConsentPayload extends PendingOAuthRequest {
+  userId: string;
+  username: string;
+  epoch: number;
+  availableProjects: Array<{ repo_url: string; project_name: string }>;
 }
 
 function sha256Hex(value: string): string {
@@ -70,12 +85,32 @@ function formatCookie(name: string, value: string, path: string, secure: boolean
   return `${name}=${value}; Path=${path}; HttpOnly; SameSite=Lax; Max-Age=${maxAge}${secure ? "; Secure" : ""}`;
 }
 
-function htmlPage(title: string, body: string, status = 200, headers = new Headers()): Response {
+function consentFormActionSources(redirectUri: string): string[] {
+  const sources = ["'self'"];
+  try {
+    const origin = new URL(redirectUri).origin;
+    if (origin && origin !== "null" && !/[\s;,]/.test(origin)) {
+      sources.push(origin);
+    }
+  } catch {
+    // Keep strict 'self' if redirectUri cannot be parsed
+  }
+  return sources;
+}
+
+function htmlPage(
+  title: string,
+  body: string,
+  status = 200,
+  headers = new Headers(),
+  formActionSources: readonly string[] = ["'self'"],
+): Response {
+  const formAction = formActionSources.filter((s) => s && !/[\s;,]/.test(s)).join(" ") || "'self'";
   headers.set("Content-Type", "text/html; charset=utf-8");
   headers.set("Cache-Control", "no-store");
   headers.set(
     "Content-Security-Policy",
-    "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'",
+    `default-src 'none'; style-src 'unsafe-inline'; form-action ${formAction}; frame-ancestors 'none'`,
   );
   headers.set("X-Frame-Options", "DENY");
   return new Response(
@@ -317,25 +352,47 @@ async function resolveOAuthClient(ctx: CloudContext, clientId: string): Promise<
   });
 }
 
-function renderConsentPage(client: OAuthClientInfo, redirectUri: string, handle: string): string {
-  const name = escapeHtml(client.clientName);
-  const parsed = new URL(redirectUri);
-  const who = client.clientDomain
-    ? `Published by <strong>${escapeHtml(client.clientDomain)}</strong>.`
+function renderConsentPage(
+  payload: PendingConsentPayload,
+  handle: string,
+  errorMessage?: string,
+): string {
+  const name = escapeHtml(payload.clientName);
+  const parsed = new URL(payload.redirectUri);
+  const who = payload.clientDomain
+    ? `Published by <strong>${escapeHtml(payload.clientDomain)}</strong>.`
     : "This app registered itself; its name is not verified.";
   const loopbackWarn = isLoopbackHost(parsed.hostname)
     ? `<p class="warn"><strong>This sends access to an app on your computer.</strong> Continue only if you just started connecting from it.</p>`
     : "";
-  return `<h1>Allow ${name} to read your xtctx cloud?</h1>
-<p>${who} Access will be sent to <strong>${escapeHtml(parsed.host)}</strong>.</p>
+  const errorBanner = errorMessage ? `<p class="warn">${escapeHtml(errorMessage)}</p>` : "";
+  const projectList = payload.availableProjects.length
+    ? payload.availableProjects
+        .map(
+          (p) =>
+            `<label style="display:flex;align-items:center;gap:.5rem;margin:.35rem 0">` +
+            `<input type="checkbox" name="project" value="${escapeHtml(p.repo_url)}">` +
+            `<span><strong>${escapeHtml(p.project_name)}</strong> <small>(${escapeHtml(p.repo_url)})</small></span>` +
+            `</label>`,
+        )
+        .join("")
+    : `<p>No projects have been uploaded yet for <strong>${escapeHtml(payload.username)}</strong>.</p>`;
+  return `<h1>Allow ${name} to read selected xtctx projects?</h1>
+<p>Signed in as <strong>${escapeHtml(payload.username)}</strong>. ${who} Access will be sent to <strong>${escapeHtml(parsed.host)}</strong>.</p>
 ${loopbackWarn}
-<p>It will be able to:</p>
-<ul><li><strong>read</strong>: list and read the transcripts uploaded to your xtctx cloud account, from every device and project.</li></ul>
-<p>It will not be able to upload, change or delete anything. You sign in with GitHub next.</p>
-<form method="post">
+${errorBanner}
+<p>Select which projects this client may read. It will <strong>only</strong> see the checked projects, and will not be able to upload, change, or delete anything:</p>
+<p class="muted" style="color:var(--muted);font-size:.9em">Nothing on your computer is uploaded by granting access. For selected projects, this client can read already-synced redacted transcripts, session metadata, and search results. Access can refresh for up to 30 days. Revoke this client under Connections in the dashboard or with <code>xtctx sync revoke</code>.</p>
+<form method="post" action="/authorize" style="display:block">
   <input type="hidden" name="handle" value="${escapeHtml(handle)}">
-  <button name="decision" value="approve">Allow</button>
-  <button name="decision" value="deny">Deny</button>
+  <div style="margin:.75rem 0">${projectList}</div>
+  <label style="display:block;margin:.75rem 0">Or grant a specific repository ID (optional):<br>
+    <input type="text" name="custom_project" placeholder="github.com/you/repo" style="width:100%;padding:.45rem;margin-top:.25rem">
+  </label>
+  <div style="display:flex;flex-wrap:wrap;gap:.65rem;margin-top:1.25rem">
+    <button name="decision" value="approve">Allow selected projects</button>
+    <button name="decision" value="deny">Deny</button>
+  </div>
 </form>`;
 }
 
@@ -348,6 +405,32 @@ export async function handleAuthorize(request: Request, ctx: CloudContext): Prom
 
   if (request.method === "GET") {
     const url = new URL(request.url);
+    const existingHandle = url.searchParams.get("handle") ?? "";
+    if (existingHandle) {
+      const presentedCookie = cookieValue(request, CONSENT_COOKIE) ?? "";
+      if (!presentedCookie) {
+        return htmlPage("Sign-in failed", "<h1>Sign-in failed</h1><p>Expired or invalid consent session.</p>", 400);
+      }
+      const pending = await withSystemDb(ctx, async (dbClient) => {
+        const res = await dbClient.query<{ cookie_hash: string; payload: PendingConsentPayload }>(
+          `SELECT cookie_hash, payload FROM oauth_pending_auth
+           WHERE id = $1 AND kind = 'consent' AND expires_at > now()`,
+          [existingHandle],
+        );
+        return res.rows[0] ?? null;
+      });
+      if (!pending || !constantTimeEqualHex(pending.cookie_hash, sha256Hex(presentedCookie))) {
+        return htmlPage("Sign-in failed", "<h1>Sign-in failed</h1><p>Expired or invalid consent session.</p>", 400);
+      }
+      return htmlPage(
+        `Authorize ${pending.payload.clientName}`,
+        renderConsentPage(pending.payload, existingHandle),
+        200,
+        new Headers(),
+        consentFormActionSources(pending.payload.redirectUri),
+      );
+    }
+
     const clientId = url.searchParams.get("client_id") ?? "";
     const redirectUriRaw = url.searchParams.get("redirect_uri") ?? "";
     const responseType = url.searchParams.get("response_type") ?? "";
@@ -390,28 +473,42 @@ export async function handleAuthorize(request: Request, ctx: CloudContext): Prom
       );
     }
 
-    const handle = randomVerifier();
-    const cookieSecret = randomVerifier();
-    const payload: PendingConsentPayload = {
+    const verifier = randomVerifier();
+    const ghState = `mcp.${randomVerifier()}`;
+    const ghCookieSecret = randomVerifier();
+    const ghPayload: PendingGithubPayload = {
       clientId: client.clientId,
+      clientName: client.clientName,
+      clientDomain: client.clientDomain,
       redirectUri: validatedRedirect,
       state,
       codeChallenge,
       resource,
+      verifier,
     };
 
     await withSystemDb(ctx, async (dbClient) => {
       await dbClient.query("DELETE FROM oauth_pending_auth WHERE expires_at <= now()");
       await dbClient.query(
         `INSERT INTO oauth_pending_auth (id, kind, cookie_hash, payload, expires_at)
-         VALUES ($1, 'consent', $2, $3::jsonb, now() + interval '10 minutes')`,
-        [handle, sha256Hex(cookieSecret), JSON.stringify(payload)],
+         VALUES ($1, 'mcp_github', $2, $3::jsonb, now() + interval '10 minutes')`,
+        [ghState, sha256Hex(ghCookieSecret), JSON.stringify(ghPayload)],
       );
     });
 
+    const github = new URL("https://github.com/login/oauth/authorize");
+    github.searchParams.set("client_id", ctx.githubClientId);
+    github.searchParams.set("redirect_uri", `${origin}${GITHUB_CALLBACK_PATH}`);
+    github.searchParams.set("scope", "read:user");
+    github.searchParams.set("state", ghState);
+    github.searchParams.set("code_challenge", s256(verifier));
+    github.searchParams.set("code_challenge_method", "S256");
+    github.searchParams.set("allow_signup", "false");
+
     const headers = new Headers();
-    headers.set("Set-Cookie", formatCookie(CONSENT_COOKIE, cookieSecret, "/authorize", secure, 600));
-    return htmlPage(`Authorize ${client.clientName}`, renderConsentPage(client, validatedRedirect, handle), 200, headers);
+    headers.set("Set-Cookie", formatCookie(MCP_OAUTH_COOKIE, ghCookieSecret, GITHUB_CALLBACK_PATH, secure, 600));
+    headers.set("Location", github.toString());
+    return new Response(null, { status: 302, headers });
   }
 
   if (request.method === "POST") {
@@ -430,9 +527,8 @@ export async function handleAuthorize(request: Request, ctx: CloudContext): Prom
 
     const pending = await withSystemDb(ctx, async (dbClient) => {
       const res = await dbClient.query<{ cookie_hash: string; payload: PendingConsentPayload }>(
-        `DELETE FROM oauth_pending_auth
-         WHERE id = $1 AND kind = 'consent' AND expires_at > now()
-         RETURNING cookie_hash, payload`,
+        `SELECT cookie_hash, payload FROM oauth_pending_auth
+         WHERE id = $1 AND kind = 'consent' AND expires_at > now()`,
         [handle],
       );
       return res.rows[0] ?? null;
@@ -442,47 +538,86 @@ export async function handleAuthorize(request: Request, ctx: CloudContext): Prom
       return htmlPage("Sign-in failed", "<h1>Sign-in failed</h1><p>Expired or invalid consent session.</p>", 400);
     }
 
-    const headers = new Headers();
-    headers.append("Set-Cookie", formatCookie(CONSENT_COOKIE, "", "/authorize", secure, 0));
+    if (decision === "approve") {
+      const selected = normalizeGrantedRepos([
+        ...form.getAll("project"),
+        ...(form.get("custom_project") ? [form.get("custom_project")!] : []),
+      ]);
+      if (selected.length === 0) {
+        return htmlPage(
+          `Authorize ${pending.payload.clientName}`,
+          renderConsentPage(pending.payload, handle, "Select at least one project before continuing."),
+          400,
+          new Headers(),
+          consentFormActionSources(pending.payload.redirectUri),
+        );
+      }
+      await withSystemDb(ctx, async (dbClient) => {
+        await dbClient.query("DELETE FROM oauth_pending_auth WHERE id = $1", [handle]);
+      });
 
-    if (decision !== "approve") {
-      headers.set(
-        "Location",
-        oauthErrorRedirect(
-          pending.payload.redirectUri,
-          origin,
-          "access_denied",
-          "The user denied the authorization request",
-          pending.payload.state,
-        ),
-      );
+      const headers = new Headers();
+      headers.append("Set-Cookie", formatCookie(CONSENT_COOKIE, "", "/authorize", secure, 0));
+
+      if (!(await isAccountCurrent(ctx, pending.payload.userId, pending.payload.epoch))) {
+        headers.set(
+          "Location",
+          oauthErrorRedirect(
+            pending.payload.redirectUri,
+            origin,
+            "access_denied",
+            "Account session is no longer active",
+            pending.payload.state,
+          ),
+        );
+        return new Response(null, { status: 302, headers });
+      }
+
+      const authCode = randomVerifier();
+      await withSystemDb(ctx, async (dbClient) => {
+        await dbClient.query(
+          `INSERT INTO oauth_codes (
+             code_hash, client_id, user_id, username, epoch, redirect_uri,
+             code_challenge, resource, scope, granted_repos, expires_at
+           ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::text[], now() + interval '5 minutes')`,
+          [
+            sha256Hex(authCode),
+            pending.payload.clientId,
+            pending.payload.userId,
+            pending.payload.username,
+            pending.payload.epoch,
+            pending.payload.redirectUri,
+            pending.payload.codeChallenge,
+            pending.payload.resource,
+            SCOPE_READ,
+            selected,
+          ],
+        );
+      });
+
+      const redirect = new URL(pending.payload.redirectUri);
+      redirect.searchParams.set("code", authCode);
+      redirect.searchParams.set("iss", origin);
+      if (pending.payload.state) redirect.searchParams.set("state", pending.payload.state);
+      headers.set("Location", redirect.toString());
       return new Response(null, { status: 302, headers });
     }
 
-    const verifier = randomVerifier();
-    const ghState = `mcp.${randomVerifier()}`;
-    const ghCookieSecret = randomVerifier();
-    const ghPayload: PendingGithubPayload = { ...pending.payload, verifier };
-
     await withSystemDb(ctx, async (dbClient) => {
-      await dbClient.query(
-        `INSERT INTO oauth_pending_auth (id, kind, cookie_hash, payload, expires_at)
-         VALUES ($1, 'mcp_github', $2, $3::jsonb, now() + interval '10 minutes')`,
-        [ghState, sha256Hex(ghCookieSecret), JSON.stringify(ghPayload)],
-      );
+      await dbClient.query("DELETE FROM oauth_pending_auth WHERE id = $1", [handle]);
     });
-
-    const github = new URL("https://github.com/login/oauth/authorize");
-    github.searchParams.set("client_id", ctx.githubClientId);
-    github.searchParams.set("redirect_uri", `${origin}${GITHUB_CALLBACK_PATH}`);
-    github.searchParams.set("scope", "read:user");
-    github.searchParams.set("state", ghState);
-    github.searchParams.set("code_challenge", s256(verifier));
-    github.searchParams.set("code_challenge_method", "S256");
-    github.searchParams.set("allow_signup", "false");
-
-    headers.append("Set-Cookie", formatCookie(MCP_OAUTH_COOKIE, ghCookieSecret, GITHUB_CALLBACK_PATH, secure, 600));
-    headers.set("Location", github.toString());
+    const headers = new Headers();
+    headers.append("Set-Cookie", formatCookie(CONSENT_COOKIE, "", "/authorize", secure, 0));
+    headers.set(
+      "Location",
+      oauthErrorRedirect(
+        pending.payload.redirectUri,
+        origin,
+        "access_denied",
+        "The user denied the authorization request",
+        pending.payload.state,
+      ),
+    );
     return new Response(null, { status: 302, headers });
   }
 
@@ -544,33 +679,33 @@ export async function handleMcpGithubCallback(request: Request, ctx: CloudContex
   }
 
   const epoch = await upsertUser(ctx, userId, ghUser.login);
-  const authCode = randomVerifier();
+  const availableProjects = await listUserProjects(ctx, userId);
+  const handle = randomVerifier();
+  const consentCookieSecret = randomVerifier();
+  const consentPayload: PendingConsentPayload = {
+    clientId: pending.payload.clientId,
+    clientName: pending.payload.clientName,
+    clientDomain: pending.payload.clientDomain,
+    redirectUri: pending.payload.redirectUri,
+    state: pending.payload.state,
+    codeChallenge: pending.payload.codeChallenge,
+    resource: pending.payload.resource,
+    userId,
+    username: ghUser.login,
+    epoch,
+    availableProjects,
+  };
 
   await withSystemDb(ctx, async (dbClient) => {
     await dbClient.query(
-      `INSERT INTO oauth_codes (
-         code_hash, client_id, user_id, username, epoch, redirect_uri,
-         code_challenge, resource, scope, expires_at
-       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, now() + interval '5 minutes')`,
-      [
-        sha256Hex(authCode),
-        pending.payload.clientId,
-        userId,
-        ghUser.login,
-        epoch,
-        pending.payload.redirectUri,
-        pending.payload.codeChallenge,
-        pending.payload.resource,
-        SCOPE_READ,
-      ],
+      `INSERT INTO oauth_pending_auth (id, kind, cookie_hash, payload, expires_at)
+       VALUES ($1, 'consent', $2, $3::jsonb, now() + interval '10 minutes')`,
+      [handle, sha256Hex(consentCookieSecret), JSON.stringify(consentPayload)],
     );
   });
 
-  const redirect = new URL(pending.payload.redirectUri);
-  redirect.searchParams.set("code", authCode);
-  redirect.searchParams.set("iss", origin);
-  if (pending.payload.state) redirect.searchParams.set("state", pending.payload.state);
-  headers.set("Location", redirect.toString());
+  headers.append("Set-Cookie", formatCookie(CONSENT_COOKIE, consentCookieSecret, "/authorize", secure, 600));
+  headers.set("Location", `${origin}/authorize?handle=${encodeURIComponent(handle)}`);
   return new Response(null, { status: 302, headers });
 }
 
@@ -635,11 +770,12 @@ export async function handleOAuthToken(request: Request, ctx: CloudContext): Pro
         code_challenge: string;
         resource: string;
         scope: string;
+        granted_repos: string[] | null;
       }>(
         `UPDATE oauth_codes
          SET used_at = now()
          WHERE code_hash = $1 AND used_at IS NULL AND expires_at > now()
-         RETURNING client_id, user_id, username, epoch, redirect_uri, code_challenge, resource, scope`,
+         RETURNING client_id, user_id, username, epoch, redirect_uri, code_challenge, resource, scope, granted_repos`,
         [sha256Hex(code)],
       );
       return res.rows[0] ?? null;
@@ -647,6 +783,10 @@ export async function handleOAuthToken(request: Request, ctx: CloudContext): Pro
 
     if (!row || row.client_id !== clientId || row.redirect_uri !== redirectUri) {
       return tokenError("invalid_grant", "Invalid or expired authorization code");
+    }
+    const grantedRepos = normalizeGrantedRepos(row.granted_repos);
+    if (grantedRepos.length === 0) {
+      return tokenError("invalid_grant", "Authorization grant has no project scope");
     }
     if (resource && resource !== row.resource) {
       return tokenError("invalid_target", "Requested resource does not match authorization grant");
@@ -658,12 +798,22 @@ export async function handleOAuthToken(request: Request, ctx: CloudContext): Pro
       return tokenError("invalid_grant", "Account session is no longer active");
     }
 
+    const resolvedClient = await resolveOAuthClient(ctx, row.client_id);
+    const cred = await createMcpCredential(ctx, {
+      userId: row.user_id,
+      kind: "oauth",
+      label: resolvedClient?.clientName ?? row.client_id,
+      clientId: row.client_id,
+      grantedRepos,
+      expiresAt: new Date(Date.now() + OAUTH_REFRESH_TTL_SECONDS * 1000),
+    });
+
     const refreshToken = randomVerifier();
     await withSystemDb(ctx, async (dbClient) => {
       await dbClient.query(
         `INSERT INTO oauth_refresh_tokens (
-           token_hash, client_id, user_id, username, epoch, resource, scope, expires_at
-         ) VALUES ($1, $2, $3, $4, $5, $6, $7, now() + ($8 * interval '1 second'))`,
+           token_hash, client_id, user_id, username, epoch, resource, scope, granted_repos, credential_id, expires_at
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8::text[], $9, now() + ($10 * interval '1 second'))`,
         [
           sha256Hex(refreshToken),
           row.client_id,
@@ -672,6 +822,8 @@ export async function handleOAuthToken(request: Request, ctx: CloudContext): Pro
           Number(row.epoch),
           row.resource,
           SCOPE_READ,
+          grantedRepos,
+          cred.id,
           OAUTH_REFRESH_TTL_SECONDS,
         ],
       );
@@ -679,7 +831,13 @@ export async function handleOAuthToken(request: Request, ctx: CloudContext): Pro
 
     const accessToken = await mintToken(
       ctx,
-      { userId: row.user_id, username: row.username, epoch: Number(row.epoch), scopes: [SCOPE_READ] },
+      {
+        userId: row.user_id,
+        username: row.username,
+        credentialId: cred.id,
+        epoch: Number(row.epoch),
+        scopes: [SCOPE_READ],
+      },
       OAUTH_ACCESS_TTL_SECONDS,
     );
 
@@ -709,11 +867,13 @@ export async function handleOAuthToken(request: Request, ctx: CloudContext): Pro
         epoch: number;
         resource: string;
         scope: string;
+        granted_repos: string[] | null;
+        credential_id: string | null;
       }>(
         `UPDATE oauth_refresh_tokens
          SET revoked_at = now()
          WHERE token_hash = $1 AND revoked_at IS NULL AND expires_at > now()
-         RETURNING client_id, user_id, username, epoch, resource, scope`,
+         RETURNING client_id, user_id, username, epoch, resource, scope, granted_repos, credential_id`,
         [sha256Hex(presentedRefresh)],
       );
       return res.rows[0] ?? null;
@@ -722,32 +882,74 @@ export async function handleOAuthToken(request: Request, ctx: CloudContext): Pro
     if (!row || (clientId && row.client_id !== clientId)) {
       return tokenError("invalid_grant", "Invalid or revoked refresh token");
     }
+    if (!clientId) {
+      const client = await resolveOAuthClient(ctx, row.client_id);
+      if (client && client.tokenEndpointAuthMethod !== "none" && client.clientSecretHash) {
+        return tokenError("invalid_client", "Client authentication required", 401);
+      }
+    }
+    if (!row.credential_id) {
+      return tokenError("invalid_grant", "Legacy refresh token lacks project scope; sign in again");
+    }
     if (!(await isAccountCurrent(ctx, row.user_id, Number(row.epoch)))) {
       return tokenError("invalid_grant", "Account session is no longer active");
+    }
+    const activeCred = await resolveActiveMcpCredential(ctx, row.user_id, row.credential_id);
+    if (!activeCred || activeCred.grantedRepos.length === 0) {
+      return tokenError("invalid_grant", "Credential has been revoked or expired");
     }
 
     const nextRefresh = randomVerifier();
     await withSystemDb(ctx, async (dbClient) => {
-      await dbClient.query(
-        `INSERT INTO oauth_refresh_tokens (
-           token_hash, client_id, user_id, username, epoch, resource, scope, expires_at
-         ) VALUES ($1, $2, $3, $4, $5, $6, $7, now() + ($8 * interval '1 second'))`,
-        [
-          sha256Hex(nextRefresh),
-          row.client_id,
-          row.user_id,
-          row.username,
-          Number(row.epoch),
-          row.resource,
-          SCOPE_READ,
-          OAUTH_REFRESH_TTL_SECONDS,
-        ],
-      );
+      if (activeCred.expiresAt) {
+        await dbClient.query(
+          `INSERT INTO oauth_refresh_tokens (
+             token_hash, client_id, user_id, username, epoch, resource, scope, granted_repos, credential_id, expires_at
+           ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8::text[], $9, LEAST(now() + ($10 * interval '1 second'), $11::timestamptz))`,
+          [
+            sha256Hex(nextRefresh),
+            row.client_id,
+            row.user_id,
+            row.username,
+            Number(row.epoch),
+            row.resource,
+            SCOPE_READ,
+            activeCred.grantedRepos,
+            activeCred.id,
+            OAUTH_REFRESH_TTL_SECONDS,
+            activeCred.expiresAt,
+          ],
+        );
+      } else {
+        await dbClient.query(
+          `INSERT INTO oauth_refresh_tokens (
+             token_hash, client_id, user_id, username, epoch, resource, scope, granted_repos, credential_id, expires_at
+           ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8::text[], $9, now() + ($10 * interval '1 second'))`,
+          [
+            sha256Hex(nextRefresh),
+            row.client_id,
+            row.user_id,
+            row.username,
+            Number(row.epoch),
+            row.resource,
+            SCOPE_READ,
+            activeCred.grantedRepos,
+            activeCred.id,
+            OAUTH_REFRESH_TTL_SECONDS,
+          ],
+        );
+      }
     });
 
     const accessToken = await mintToken(
       ctx,
-      { userId: row.user_id, username: row.username, epoch: Number(row.epoch), scopes: [SCOPE_READ] },
+      {
+        userId: row.user_id,
+        username: row.username,
+        credentialId: activeCred.id,
+        epoch: Number(row.epoch),
+        scopes: [SCOPE_READ],
+      },
       OAUTH_ACCESS_TTL_SECONDS,
     );
 

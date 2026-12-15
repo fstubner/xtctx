@@ -55,7 +55,7 @@ describe("PostgreSQL FTS, pgvector 0.8 halfvec HNSW, and SKIP LOCKED worker", ()
     const hybridNoEmbed = await searchMessages(ctx, "github:1", { query: "orchid", mode: "hybrid", limit: 10 });
     expect(hybridNoEmbed.effective_mode).toBe("keyword");
     expect(hybridNoEmbed.semantic_ready).toBe(false);
-    expect(hybridNoEmbed.fallback).toContain("Semantic index not ready");
+    expect(hybridNoEmbed.fallback).toContain("Keyword search only");
     await expect(searchMessages(ctx, "github:1", { query: "orchid", mode: "semantic", limit: 10 })).rejects.toThrow(
       "not configured",
     );

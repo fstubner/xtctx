@@ -35,7 +35,8 @@ The compose stack boots:
 | `POST /auth/device/code`, `POST /auth/device/poll` | `xtctx login` (GitHub Device Flow) | none |
 | `POST /api/stream`, `GET /api/sync-capabilities` | `xtctx sync` & browser extension | CLI/sync token (`sync:write`) |
 | `POST /api/coverage` | v1/v2 source coverage receipts | Sync token (`sync:write`) with device id |
-| `POST /api/tokens` | `xtctx sync token` | Sync token (`sync:write`) -> `read`-only token |
+| `POST /api/tokens` | `xtctx sync token` | Sync token (`sync:write`) -> per-project `read` credential |
+| `GET /api/credentials`, `DELETE /api/credentials/:id` | `xtctx sync credentials` / `revoke` | Sync token (`sync:write`) -> list/revoke one MCP credential |
 | `POST /auth/logout`, `DELETE /api/me` | `xtctx logout [--delete-data]` | CLI token (`account:delete` for deletion) |
 | `GET /health` | Health check | none (`X-Xtctx-Server-Version` header on all responses) |
 
@@ -49,9 +50,9 @@ The compose stack boots:
 ## Hybrid Search & Embeddings
 
 `EMBEDDING_PROVIDER` selects the embedding backend:
-- `local` (default): `Xenova/bge-small-en-v1.5` (384-dim `halfvec(384)`, FP32 via `@huggingface/transformers`). Runs locally in Node with zero external AI API calls.
+- `none` (default): disables embeddings cleanly; lexical (`to_tsvector('simple')`) search stays active and `hybrid` reports explicit lexical fallback (`Keyword search only (embeddings are disabled on this server)`). Disabling embeddings prevents sending text to an external embedding service, while opted-in transcripts remain stored on the sync server.
+- `local`: `Xenova/bge-small-en-v1.5` (384-dim `halfvec(384)`, FP32 via `@huggingface/transformers`). Runs locally in Node with zero external AI API calls (default in `docker-compose.yml`).
 - `openai`: calls an OpenAI-compatible embeddings endpoint (`EMBEDDING_API_URL`, optional `EMBEDDING_API_KEY`, `EMBEDDING_MODEL`) returning 384-dim vectors.
-- `none`: disables embeddings cleanly; lexical (`to_tsvector('simple')`) search stays active and `hybrid` reports explicit lexical fallback.
 
 Vector search queries `message_chunks` (`halfvec(384)`) with `pgvector >= 0.8` HNSW (`halfvec_cosine_ops`) using `SET LOCAL hnsw.iterative_scan = relaxed_order` and `ef_search = 80`, then fuses lexical + dense rankings with Reciprocal Rank Fusion (`k = 60`).
 
@@ -67,7 +68,7 @@ Vector search queries `message_chunks` (`halfvec(384)`) with `pgvector >= 0.8` H
 | `GITHUB_CLIENT_ID` / `GITHUB_CLIENT_SECRET` | GitHub OAuth App credentials (Device Flow + `/authorize` / `/dashboard`) | unset |
 | `ALLOWED_ORIGINS` | Comma-separated browser origins allowed for CORS (e.g. Chrome extension) | unset |
 | `MAX_UPLOAD_BODY_BYTES` / `MAX_UPLOAD_MESSAGE_BYTES` | Override `/api/stream` body/message byte caps | `8 MiB` / `4 MiB` |
-| `EMBEDDING_PROVIDER` | `local`, `openai`, or `none` | `local` |
+| `EMBEDDING_PROVIDER` | `none`, `local`, or `openai` | `none` (`local` in compose) |
 | `EMBEDDING_MODEL` | Model name for `local` or `openai` | `Xenova/bge-small-en-v1.5` / `text-embedding-3-small` |
 | `EMBEDDING_API_URL` | Base URL or full `/embeddings` URL for `openai` provider | unset |
 | `EMBEDDING_API_KEY` | Bearer token for `openai` provider | unset |

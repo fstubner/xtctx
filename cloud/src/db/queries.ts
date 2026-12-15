@@ -1,7 +1,37 @@
+import { randomBytes } from "node:crypto";
 import type { PoolClient } from "pg";
 import type { CloudContext, MessageRecord, SessionRecord } from "../types.js";
 import { sliceCodePoints } from "../redact.js";
 import { withSystemDb, withUserDb } from "./pool.js";
+
+export function resolveEffectiveRepos(
+  allowedRepos: readonly string[] | undefined,
+  requestedRepo?: string,
+): string[] | undefined {
+  if (allowedRepos !== undefined) {
+    if (allowedRepos.length === 0) return [];
+    if (requestedRepo !== undefined) {
+      return allowedRepos.includes(requestedRepo) ? [requestedRepo] : [];
+    }
+    return [...allowedRepos];
+  }
+  return requestedRepo !== undefined ? [requestedRepo] : undefined;
+}
+
+export function normalizeGrantedRepos(repos: unknown): string[] {
+  if (!Array.isArray(repos)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of repos) {
+    if (typeof item !== "string") continue;
+    const trimmed = item.trim();
+    if (!trimmed || trimmed.length > 512 || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+    if (out.length >= 50) break;
+  }
+  return out;
+}
 
 const toIso = (val: unknown): string => (val instanceof Date ? val.toISOString() : String(val ?? ""));
 
@@ -32,20 +62,45 @@ function mapSessionRow(row: Record<string, unknown>, overrideRepoUrl?: string): 
 export async function getRecentSessions(
   ctx: Pick<CloudContext, "pool" | "appRole">,
   userId: string,
-  options: { repoUrl?: string; branchFilter?: string[]; toolFilter?: string[]; limit: number },
+  options: {
+    repoUrl?: string;
+    allowedRepos?: readonly string[];
+    branchFilter?: string[];
+    toolFilter?: string[];
+    limit: number;
+  },
 ): Promise<SessionRecord[]> {
+  const effectiveRepos = resolveEffectiveRepos(options.allowedRepos, options.repoUrl);
+  if (effectiveRepos && effectiveRepos.length === 0) return [];
+
   return withUserDb(ctx, userId, async (client) => {
     const params: unknown[] = [userId];
     let query = `
-      SELECT s.*, d.device_name
+      SELECT s.*, d.device_name`;
+
+    if (effectiveRepos) {
+      params.push(effectiveRepos);
+      const rp = `$${params.length}::text[]`;
+      query += `,
+        CASE
+          WHEN s.repo_url = ANY(${rp}) THEN s.repo_url
+          ELSE COALESCE(
+            (SELECT p.repo_url FROM session_projects p
+             WHERE p.session_ref = s.session_ref AND p.user_id = s.user_id AND p.repo_url = ANY(${rp})
+             ORDER BY p.repo_url ASC LIMIT 1),
+            s.repo_url
+          )
+        END AS effective_repo_url`;
+    }
+
+    query += `
       FROM sessions s
       LEFT JOIN devices d ON d.id = s.device_id
       WHERE s.user_id = $1`;
 
-    if (options.repoUrl) {
-      params.push(options.repoUrl);
-      const p = `$${params.length}`;
-      query += ` AND (s.repo_url = ${p} OR EXISTS (SELECT 1 FROM session_projects p WHERE p.session_ref = s.session_ref AND p.repo_url = ${p}))`;
+    if (effectiveRepos) {
+      const rp = `$2::text[]`;
+      query += ` AND (s.repo_url = ANY(${rp}) OR EXISTS (SELECT 1 FROM session_projects p WHERE p.session_ref = s.session_ref AND p.user_id = s.user_id AND p.repo_url = ANY(${rp})))`;
     }
     if (options.toolFilter && options.toolFilter.length > 0) {
       params.push(options.toolFilter);
@@ -59,7 +114,9 @@ export async function getRecentSessions(
     query += ` ORDER BY s.last_activity_at DESC, s.session_ref ASC LIMIT $${params.length}`;
 
     const result = await client.query(query, params);
-    return result.rows.map((r) => mapSessionRow(r, options.repoUrl));
+    return result.rows.map((r) =>
+      mapSessionRow(r, options.repoUrl ?? (typeof r.effective_repo_url === "string" ? r.effective_repo_url : undefined)),
+    );
   });
 }
 
@@ -68,15 +125,39 @@ export async function getSessionMessages(
   ctx: Pick<CloudContext, "pool" | "appRole">,
   userId: string,
   sessionRef: string,
-  options: { offset: number; limit: number },
+  options: { offset: number; limit: number; allowedRepos?: readonly string[] },
 ): Promise<{ session: SessionRecord | null; messages: MessageRecord[] }> {
+  const effectiveRepos = resolveEffectiveRepos(options.allowedRepos);
+  if (effectiveRepos && effectiveRepos.length === 0) {
+    return { session: null, messages: [] };
+  }
+
   return withUserDb(ctx, userId, async (client) => {
+    const params: unknown[] = [sessionRef, userId];
+    let repoSelect = "";
+    let repoWhere = "";
+    if (effectiveRepos) {
+      params.push(effectiveRepos);
+      const rp = `$${params.length}::text[]`;
+      repoSelect = `,
+        CASE
+          WHEN s.repo_url = ANY(${rp}) THEN s.repo_url
+          ELSE COALESCE(
+            (SELECT p.repo_url FROM session_projects p
+             WHERE p.session_ref = s.session_ref AND p.user_id = s.user_id AND p.repo_url = ANY(${rp})
+             ORDER BY p.repo_url ASC LIMIT 1),
+            s.repo_url
+          )
+        END AS effective_repo_url`;
+      repoWhere = ` AND (s.repo_url = ANY(${rp}) OR EXISTS (SELECT 1 FROM session_projects p WHERE p.session_ref = s.session_ref AND p.user_id = s.user_id AND p.repo_url = ANY(${rp})))`;
+    }
+
     const sessionRes = await client.query(
-      `SELECT s.*, d.device_name
+      `SELECT s.*, d.device_name${repoSelect}
        FROM sessions s
        LEFT JOIN devices d ON d.id = s.device_id
-       WHERE s.session_ref = $1 AND s.user_id = $2`,
-      [sessionRef, userId],
+       WHERE s.session_ref = $1 AND s.user_id = $2${repoWhere}`,
+      params,
     );
     const sessionRow = sessionRes.rows[0];
     if (!sessionRow) return { session: null, messages: [] };
@@ -97,10 +178,10 @@ export async function getSessionMessages(
       `SELECT id, session_ref, tool, source_session_id, timestamp, role, content_bytes,
               message_index, content_hash, metadata_raw, indexed_at
        FROM messages
-       WHERE session_ref = $1
+       WHERE session_ref = $1 AND user_id = $2
        ORDER BY timestamp ASC, message_index ASC, id ASC
-       LIMIT $2 OFFSET $3`,
-      [sessionRef, options.limit, options.offset],
+       LIMIT $3 OFFSET $4`,
+      [sessionRef, userId, options.limit, options.offset],
     );
 
     const messages: MessageRecord[] = msgRes.rows.map((row) => ({
@@ -117,7 +198,13 @@ export async function getSessionMessages(
       indexed_at: toIso(row.indexed_at),
     }));
 
-    return { session: mapSessionRow(sessionRow), messages };
+    return {
+      session: mapSessionRow(
+        sessionRow,
+        typeof sessionRow.effective_repo_url === "string" ? sessionRow.effective_repo_url : undefined,
+      ),
+      messages,
+    };
   });
 }
 
@@ -136,8 +223,18 @@ export async function getUploadStatus(
   ctx: Pick<CloudContext, "pool" | "appRole">,
   userId: string,
   repoUrl?: string,
+  allowedRepos?: readonly string[],
 ): Promise<UploadStatusRow[]> {
+  const effectiveRepos = resolveEffectiveRepos(allowedRepos, repoUrl);
+  if (effectiveRepos && effectiveRepos.length === 0) return [];
+
   return withUserDb(ctx, userId, async (client) => {
+    const params: unknown[] = [userId];
+    let repoClause = "";
+    if (effectiveRepos) {
+      params.push(effectiveRepos);
+      repoClause = ` AND u.repo_url = ANY($${params.length}::text[])`;
+    }
     const result = await client.query<{
       repo_url: string;
       project_name: string;
@@ -152,13 +249,13 @@ export async function getUploadStatus(
                WHERE s.user_id = u.user_id
                  AND EXISTS (
                    SELECT 1 FROM session_projects p
-                   WHERE p.session_ref = s.session_ref AND p.repo_url = u.repo_url AND p.device_id = u.device_id
+                   WHERE p.session_ref = s.session_ref AND p.user_id = s.user_id AND p.repo_url = u.repo_url AND p.device_id = u.device_id
                  )) AS sessions
        FROM uploads u
        LEFT JOIN devices d ON d.id = u.device_id
-       WHERE u.user_id = $1 AND ($2::text IS NULL OR u.repo_url = $2)
+       WHERE u.user_id = $1${repoClause}
        ORDER BY u.last_upload_at DESC`,
-      [userId, repoUrl ?? null],
+      params,
     );
     return result.rows.map((r) => ({
       repo_url: r.repo_url,
@@ -218,7 +315,7 @@ export async function getAccountState(
   });
 }
 
-/** Invalidate every token and revoke active OAuth refresh tokens for this user. */
+/** Invalidate every token and revoke active OAuth refresh tokens and MCP credentials for this user. */
 export async function bumpTokenEpoch(
   ctx: Pick<CloudContext, "pool">,
   userId: string,
@@ -227,6 +324,10 @@ export async function bumpTokenEpoch(
     await bumpEpochWithClient(client, userId);
     await client.query(
       "UPDATE oauth_refresh_tokens SET revoked_at = now() WHERE user_id = $1 AND revoked_at IS NULL",
+      [userId],
+    );
+    await client.query(
+      "UPDATE mcp_credentials SET revoked_at = COALESCE(revoked_at, now()) WHERE user_id = $1 AND revoked_at IS NULL",
       [userId],
     );
   });
@@ -256,6 +357,7 @@ export async function deleteUserData(
     await bumpEpochWithClient(client, userId);
     await client.query("DELETE FROM oauth_refresh_tokens WHERE user_id = $1", [userId]);
     await client.query("DELETE FROM oauth_codes WHERE user_id = $1", [userId]);
+    await client.query("DELETE FROM mcp_credentials WHERE user_id = $1", [userId]);
     await client.query("DELETE FROM source_coverage WHERE user_id = $1", [userId]);
     await client.query("DELETE FROM coverage_evidence WHERE user_id = $1", [userId]);
     await client.query("DELETE FROM uploads WHERE user_id = $1", [userId]);
@@ -601,5 +703,171 @@ export async function getDashboardTextPage(
       ...page,
       next: options.offset + 32768 < page.content_chars ? options.offset + 32768 : null,
     };
+  });
+}
+
+export interface McpCredentialRecord {
+  id: string;
+  kind: "token" | "oauth";
+  label: string;
+  client_id: string | null;
+  projects: string[];
+  created_at: string;
+  expires_at: string | null;
+  revoked_at: string | null;
+  last_used_at: string | null;
+}
+
+export async function createMcpCredential(
+  ctx: Pick<CloudContext, "pool">,
+  input: {
+    userId: string;
+    kind: "token" | "oauth";
+    label: string;
+    clientId?: string | null;
+    grantedRepos: readonly string[];
+    expiresAt: Date | null;
+  },
+): Promise<McpCredentialRecord> {
+  const granted = normalizeGrantedRepos(input.grantedRepos);
+  if (granted.length === 0) {
+    throw new Error("At least one project is required for an MCP credential");
+  }
+  const id = `cred_${randomBytes(16).toString("hex")}`;
+  const label = (input.label.trim() || (input.kind === "oauth" ? "MCP OAuth Client" : "MCP Read Token")).slice(0, 120);
+  return withSystemDb(ctx, async (client) => {
+    const res = await client.query<{
+      id: string;
+      kind: "token" | "oauth";
+      label: string;
+      client_id: string | null;
+      granted_repos: string[];
+      created_at: Date;
+      expires_at: Date | null;
+      revoked_at: Date | null;
+      last_used_at: Date | null;
+    }>(
+      `INSERT INTO mcp_credentials (id, user_id, kind, label, client_id, granted_repos, expires_at)
+       VALUES ($1, $2, $3, $4, $5, $6::text[], $7)
+       RETURNING id, kind, label, client_id, granted_repos, created_at, expires_at, revoked_at, last_used_at`,
+      [id, input.userId, input.kind, label, input.clientId ?? null, granted, input.expiresAt],
+    );
+    const r = res.rows[0];
+    return {
+      id: r.id,
+      kind: r.kind,
+      label: r.label,
+      client_id: r.client_id,
+      projects: r.granted_repos ?? [],
+      created_at: toIso(r.created_at),
+      expires_at: r.expires_at ? toIso(r.expires_at) : null,
+      revoked_at: r.revoked_at ? toIso(r.revoked_at) : null,
+      last_used_at: r.last_used_at ? toIso(r.last_used_at) : null,
+    };
+  });
+}
+
+export async function resolveActiveMcpCredential(
+  ctx: Pick<CloudContext, "pool" | "appRole">,
+  userId: string,
+  credentialId: string,
+): Promise<{ id: string; grantedRepos: string[]; expiresAt: Date | null } | null> {
+  if (!credentialId) return null;
+  return withUserDb(ctx, userId, async (client) => {
+    const res = await client.query<{ id: string; granted_repos: string[]; expires_at: Date | null }>(
+      `UPDATE mcp_credentials
+       SET last_used_at = now()
+       WHERE id = $1
+         AND user_id = $2
+         AND revoked_at IS NULL
+         AND (expires_at IS NULL OR expires_at > now())
+       RETURNING id, granted_repos, expires_at`,
+      [credentialId, userId],
+    );
+    const row = res.rows[0];
+    if (!row || !Array.isArray(row.granted_repos) || row.granted_repos.length === 0) {
+      return null;
+    }
+    return { id: row.id, grantedRepos: row.granted_repos, expiresAt: row.expires_at ?? null };
+  });
+}
+
+export async function listMcpCredentials(
+  ctx: Pick<CloudContext, "pool" | "appRole">,
+  userId: string,
+): Promise<McpCredentialRecord[]> {
+  return withUserDb(ctx, userId, async (client) => {
+    const res = await client.query<{
+      id: string;
+      kind: "token" | "oauth";
+      label: string;
+      client_id: string | null;
+      granted_repos: string[];
+      created_at: Date;
+      expires_at: Date | null;
+      revoked_at: Date | null;
+      last_used_at: Date | null;
+    }>(
+      `SELECT id, kind, label, client_id, granted_repos, created_at, expires_at, revoked_at, last_used_at
+       FROM mcp_credentials
+       WHERE user_id = $1
+       ORDER BY created_at DESC`,
+      [userId],
+    );
+    return res.rows.map((r) => ({
+      id: r.id,
+      kind: r.kind,
+      label: r.label,
+      client_id: r.client_id,
+      projects: r.granted_repos ?? [],
+      created_at: toIso(r.created_at),
+      expires_at: r.expires_at ? toIso(r.expires_at) : null,
+      revoked_at: r.revoked_at ? toIso(r.revoked_at) : null,
+      last_used_at: r.last_used_at ? toIso(r.last_used_at) : null,
+    }));
+  });
+}
+
+export async function revokeMcpCredential(
+  ctx: Pick<CloudContext, "pool">,
+  userId: string,
+  credentialId: string,
+): Promise<boolean> {
+  if (!credentialId) return false;
+  return withSystemDb(ctx, async (client) => {
+    const res = await client.query(
+      `UPDATE mcp_credentials
+       SET revoked_at = COALESCE(revoked_at, now())
+       WHERE id = $1 AND user_id = $2`,
+      [credentialId, userId],
+    );
+    if ((res.rowCount ?? 0) === 0) return false;
+    await client.query(
+      `UPDATE oauth_refresh_tokens
+       SET revoked_at = COALESCE(revoked_at, now())
+       WHERE credential_id = $1 AND user_id = $2`,
+      [credentialId, userId],
+    );
+    return true;
+  });
+}
+
+export async function listUserProjects(
+  ctx: Pick<CloudContext, "pool" | "appRole">,
+  userId: string,
+): Promise<Array<{ repo_url: string; project_name: string }>> {
+  return withUserDb(ctx, userId, async (client) => {
+    const res = await client.query<{ repo_url: string; project_name: string }>(
+      `SELECT repo_url, MAX(project_name) AS project_name
+       FROM (
+         SELECT repo_url, project_name FROM uploads WHERE user_id = $1
+         UNION ALL
+         SELECT repo_url, project_name FROM session_projects WHERE user_id = $1
+       ) p
+       GROUP BY repo_url
+       ORDER BY repo_url ASC`,
+      [userId],
+    );
+    return res.rows;
   });
 }

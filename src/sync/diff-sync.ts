@@ -3,7 +3,7 @@ import { existsSync, realpathSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { parse as parseYaml } from "yaml";
-import { assertSecureSyncUrl, callCloud, loadCredentials, resolveUploadCredentials, type SyncCredentials } from "./client.js";
+import { assertSecureSyncUrl, callCloud, loadCredentials, loadSavedCredentials, resolveUploadCredentials, type SyncCredentials } from "./client.js";
 import { isOptedIn } from "./consent.js";
 import { getCanonicalRepoId } from "./normalizer.js";
 import { redactText, type RedactOptions } from "./redact.js";
@@ -53,6 +53,39 @@ export interface DiffSyncResult {
   upToDate: boolean;
   /** Another process was uploading this project; nothing was done. */
   busy: boolean;
+}
+
+export interface SyncPreviewSession {
+  tool: string;
+  sourceSessionId: string;
+  gitBranch: string | null;
+  startedAt: string;
+  lastActivityAt: string;
+  messageCount: number;
+  estimatedBytes: number;
+  redactionCounts: Record<string, number>;
+}
+
+export interface SyncPreviewResult {
+  projectName: string;
+  repoUrl: string;
+  optedIn: boolean;
+  loggedIn: boolean;
+  syncOrigin?: string;
+  accountWarning?: string;
+  piiRedactionEnabled: boolean;
+  indexPresent: boolean;
+  sessions: SyncPreviewSession[];
+  totals: {
+    sessionCount: number;
+    messageCount: number;
+    estimatedBytes: number;
+    totalRedacted: number;
+    redactionCounts: Record<string, number>;
+  };
+  categoriesSent: string[];
+  categoriesNotSent: string[];
+  redactionLimitations: string;
 }
 
 /**
@@ -131,7 +164,7 @@ function toUpload(
   row: MessageRow,
   maximum: number,
   redactOptions: RedactOptions,
-): { message: UploadMessage; redactedCount: number } {
+): { message: UploadMessage; redactedCount: number; redactionCounts: Record<string, number> } {
   const redacted = redactText(row.content, redactOptions);
   return {
     message: {
@@ -144,8 +177,35 @@ function toUpload(
       metadataJson: sanitizeMetadata(row.metadata_json),
     },
     redactedCount: redacted.totalRedacted,
+    redactionCounts: redacted.counts,
   };
 }
+
+function mergeCounts(target: Record<string, number>, delta: Record<string, number>): void {
+  for (const [key, count] of Object.entries(delta)) {
+    if (count > 0) target[key] = (target[key] ?? 0) + count;
+  }
+}
+
+const CATEGORIES_SENT = [
+  "Redacted message text (user, assistant, system, tool), role, timestamp, and position",
+  "Redacted session preview (up to 160 chars) and tool/session ID",
+  "Git branch and commit (when recorded), project folder basename, and canonical repo ID",
+  "Allowlisted metadata (model, toolNames, tokenEstimate, branch/commit, subagent tags) without file paths",
+  "Device ID and device label (stored in ~/.xtctx/credentials.json)",
+];
+
+const CATEGORIES_NOT_SENT = [
+  "Absolute project directory paths, transcript file paths (source_pointer), and machine hostname",
+  "Referenced local file paths (referencedFiles) and non-allowlisted metadata fields",
+  "Sessions in the local index attributed to other project directories",
+  "Unredacted local index rows (local .xtctx/state/xtctx.db is never modified by sync)",
+];
+
+const REDACTION_LIMITATIONS =
+  "Best-effort regex redaction catches known token formats (API keys, JWTs, bearer/basic auth, URL passwords, " +
+  "KEY=VALUE secrets, PEM private keys), plus PII only when sync.redactPii: true in .xtctx/config.yaml. " +
+  "It can miss custom/unformatted secrets, proprietary source code, internal hostnames, or personal details in prose.";
 
 const messageBytes = (m: UploadMessage) => Buffer.byteLength(JSON.stringify(m)) + 1;
 const SESSION_OVERHEAD = 1024;
@@ -173,6 +233,39 @@ function partsFor(session: SessionRow, messages: UploadMessage[], keepIds?: stri
 const partBytes = (p: Part) =>
   SESSION_OVERHEAD + p.messages.reduce((n, m) => n + messageBytes(m), 0) + (p.keepIds?.length ?? 0) * 70;
 
+function selectPendingSessions(
+  db: DatabaseHandle,
+  projectDir: string,
+  cursor: string,
+): {
+  changed: SessionRow[];
+  messagesSince: (sessionRef: string) => MessageRow[];
+} {
+  const scopedRoot = normalizeRootForCompare(canonicalRoot(projectDir));
+  const changed = db
+    .prepare(
+      `SELECT s.session_ref, s.tool, s.source_session_id, s.git_branch, s.git_commit,
+              s.started_at, s.last_activity_at, s.preview
+       FROM sessions s
+       WHERE ${PROJECT_ROOT_SQL.replace("project_root", "s.project_root")} = ?
+         AND (s.updated_at > ?
+              OR EXISTS (SELECT 1 FROM messages m WHERE m.session_ref = s.session_ref AND m.indexed_at > ?))
+       ORDER BY s.last_activity_at ASC, s.session_ref ASC`,
+    )
+    .all(scopedRoot, cursor, cursor) as SessionRow[];
+
+  const messagesStmt = db.prepare(
+    `SELECT id, timestamp, role, content, message_index, content_hash, metadata_json
+     FROM messages WHERE session_ref = ? AND indexed_at > ?
+     ORDER BY timestamp ASC, message_index ASC, id ASC`,
+  );
+
+  return {
+    changed,
+    messagesSince: (sessionRef: string) => messagesStmt.all(sessionRef, cursor) as MessageRow[],
+  };
+}
+
 /** Group parts into requests, in order, each under every per-request limit. */
 function packRequests(parts: Part[]): Part[][] {
   const requests: Part[][] = [];
@@ -198,6 +291,103 @@ function packRequests(parts: Part[]): Part[][] {
   }
   if (current.length > 0) requests.push(current);
   return requests;
+}
+
+/**
+ * Read-only preview of what `runDiffSync` would upload for `projectDir`, using
+ * the exact same project scoping, cursor, skip list, and redaction rules.
+ * Makes zero network calls, writes no files, and does not opt the project in.
+ */
+export async function previewDiffSync(options: { projectDir: string; replayAll?: boolean }): Promise<SyncPreviewResult> {
+  const { projectDir } = options;
+  const optedIn = await isOptedIn(projectDir);
+  let creds: SyncCredentials | null = null;
+  let accountWarning: string | undefined;
+  try {
+    creds = await resolveUploadCredentials();
+  } catch (err) {
+    accountWarning = err instanceof Error ? err.message : String(err);
+    creds = await loadSavedCredentials();
+  }
+  const redactOptions = await readSyncRedactOptions(projectDir);
+  const { repoId } = await getCanonicalRepoId(projectDir);
+  const projectName = basename(projectDir);
+
+  let syncOrigin: string | undefined;
+  let cursor = "";
+  let skippedList: SkippedMessage[] = [];
+  if (creds) {
+    try {
+      syncOrigin = new URL(creds.syncUrl).origin;
+    } catch {
+      syncOrigin = undefined;
+    }
+    const account = accountKey(creds.user.id, creds.syncUrl);
+    const state = await readAccountState(projectDir, account);
+    cursor = options.replayAll ? "" : (state.cursor ?? "");
+    skippedList = options.replayAll ? [] : state.skipped;
+  }
+
+  const dbPath = join(projectDir, ".xtctx", "state", "xtctx.db");
+  const base: SyncPreviewResult = {
+    projectName,
+    repoUrl: repoId,
+    optedIn,
+    loggedIn: Boolean(creds),
+    syncOrigin,
+    ...(accountWarning ? { accountWarning } : {}),
+    piiRedactionEnabled: Boolean(redactOptions.pii),
+    indexPresent: existsSync(dbPath),
+    sessions: [],
+    totals: { sessionCount: 0, messageCount: 0, estimatedBytes: 0, totalRedacted: 0, redactionCounts: {} },
+    categoriesSent: CATEGORIES_SENT,
+    categoriesNotSent: CATEGORIES_NOT_SENT,
+    redactionLimitations: REDACTION_LIMITATIONS,
+  };
+  if (!base.indexPresent) return base;
+
+  const skipped = new Set(skippedList.map((s) => skipKey(s.sessionRef, s.messageId)));
+  const db: DatabaseHandle = new Database(dbPath, { readonly: true, fileMustExist: true });
+  try {
+    const { changed, messagesSince } = selectPendingSessions(db, projectDir, cursor);
+
+    for (const session of changed) {
+      const rows = messagesSince(session.session_ref).filter(
+        (r) => !skipped.has(skipKey(session.session_ref, r.id)),
+      );
+      const sessionCounts: Record<string, number> = {};
+      let estimatedBytes = SESSION_OVERHEAD;
+      if (session.preview) {
+        const previewRedacted = redactText(session.preview, redactOptions);
+        mergeCounts(sessionCounts, previewRedacted.counts);
+      }
+      for (const row of rows) {
+        const uploaded = toUpload(row, UPLOAD_LIMITS.maxMessageBytes, redactOptions);
+        estimatedBytes += messageBytes(uploaded.message);
+        mergeCounts(sessionCounts, uploaded.redactionCounts);
+      }
+      const sessionRedacted = Object.values(sessionCounts).reduce((sum, n) => sum + n, 0);
+      base.sessions.push({
+        tool: session.tool,
+        sourceSessionId: session.source_session_id,
+        gitBranch: session.git_branch || null,
+        startedAt: session.started_at,
+        lastActivityAt: session.last_activity_at,
+        messageCount: rows.length,
+        estimatedBytes,
+        redactionCounts: sessionCounts,
+      });
+      base.totals.sessionCount += 1;
+      base.totals.messageCount += rows.length;
+      base.totals.estimatedBytes += estimatedBytes;
+      base.totals.totalRedacted += sessionRedacted;
+      mergeCounts(base.totals.redactionCounts, sessionCounts);
+    }
+  } finally {
+    db.close();
+  }
+
+  return base;
 }
 
 /**
@@ -303,23 +493,7 @@ async function upload(
       }
     }
 
-    const changed = db
-      .prepare(
-        `SELECT s.session_ref, s.tool, s.source_session_id, s.git_branch, s.git_commit,
-                s.started_at, s.last_activity_at, s.preview
-         FROM sessions s
-         WHERE ${PROJECT_ROOT_SQL.replace("project_root", "s.project_root")} = ?
-           AND (s.updated_at > ?
-                OR EXISTS (SELECT 1 FROM messages m WHERE m.session_ref = s.session_ref AND m.indexed_at > ?))
-         ORDER BY s.last_activity_at ASC, s.session_ref ASC`,
-      )
-      .all(scopedRoot, cursor, cursor) as SessionRow[];
-
-    const messagesSince = db.prepare(
-      `SELECT id, timestamp, role, content, message_index, content_hash, metadata_json
-       FROM messages WHERE session_ref = ? AND indexed_at > ?
-       ORDER BY timestamp ASC, message_index ASC, id ASC`,
-    );
+    const { changed, messagesSince } = selectPendingSessions(db, projectDir, cursor);
     const localIds = (sessionRef: string) =>
       (db.prepare(`SELECT id FROM messages WHERE session_ref = ?`).all(sessionRef) as Array<{ id: string }>)
         .map((r) => r.id)
@@ -436,7 +610,7 @@ async function upload(
     // Pass 1: what changed, per session.
     const firstPass: Part[] = [];
     for (const session of changed) {
-      const rows = messagesSince.all(session.session_ref, cursor) as MessageRow[];
+      const rows = messagesSince(session.session_ref);
       firstPass.push(...partsFor(session, unskipped(session.session_ref, rows)));
     }
     const counts = await send(firstPass);

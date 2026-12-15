@@ -113,6 +113,88 @@ describe("dashboard GitHub auth, assets, projects/skills, and session delete", (
     expect((await call(ctx, `/dashboard/api/sessions?session=${encodeURIComponent(ref)}`, { method: "DELETE", headers: { Cookie: c1, Origin: ctx.publicUrl } })).status).toBe(200);
     expect((await pool.query("SELECT COUNT(*)::int AS n FROM messages WHERE session_ref = $1", [ref])).rows[0].n).toBe(0);
   });
+
+  it("handles dashboard search via POST body only, rejects GET without echoing, and never logs query terms", async () => {
+    const ctx = createTestContext(pool);
+    const t1 = await mintFixtureToken(ctx, "1");
+    const needle = "SENSITIVE_DECISION_NEEDLE_8421";
+    await post(
+      ctx,
+      t1,
+      upload([session({ sourceSessionId: "s-search" }, [message(0, { content: `We decided ${needle} today` })])]),
+    );
+    const c1 = await dashboardCookie(ctx, "1");
+
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => undefined);
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+
+    const getRes = await call(ctx, `/dashboard/api/search?q=${encodeURIComponent(needle)}`, {
+      method: "GET",
+      headers: { Cookie: c1 },
+    });
+    expect(getRes.status).toBe(405);
+    expect(await getRes.text()).not.toContain(needle);
+
+    const postRes = await call(ctx, "/dashboard/api/search", {
+      method: "POST",
+      headers: { Cookie: c1, Origin: ctx.publicUrl, "Content-Type": "application/json" },
+      body: JSON.stringify({ query: needle, mode: "keyword" }),
+    });
+    expect(postRes.status).toBe(200);
+    const body = (await postRes.json()) as { matches: Array<{ excerpt: string }> };
+    expect(body.matches).toHaveLength(1);
+    expect(body.matches[0].excerpt).toContain(needle);
+
+    const logged = [...logSpy.mock.calls, ...errSpy.mock.calls].flat().join(" ");
+    expect(logged).not.toContain(needle);
+  });
+
+  it("lists and individually revokes MCP credentials via dashboard API with tenant and origin checks", async () => {
+    const ctx = createTestContext(pool);
+    const t1 = await mintFixtureToken(ctx, "1");
+    const c1 = await dashboardCookie(ctx, "1");
+    const c2 = await dashboardCookie(ctx, "2");
+
+    const tok1 = (await (
+      await call(ctx, "/api/tokens", {
+        method: "POST",
+        token: t1,
+        body: JSON.stringify({ projects: ["github.com/u1/a"], label: "Client One" }),
+      })
+    ).json()) as { id: string; token: string };
+    const tok2 = (await (
+      await call(ctx, "/api/tokens", {
+        method: "POST",
+        token: t1,
+        body: JSON.stringify({ projects: ["github.com/u1/b"], label: "Client Two" }),
+      })
+    ).json()) as { id: string; token: string };
+
+    const list1 = await call(ctx, "/dashboard/api/credentials", { headers: { Cookie: c1 } });
+    expect(list1.status).toBe(200);
+    expect(((await list1.json()) as { credentials: unknown[] }).credentials).toHaveLength(2);
+
+    const list2 = await call(ctx, "/dashboard/api/credentials", { headers: { Cookie: c2 } });
+    expect(list2.status).toBe(200);
+    expect(((await list2.json()) as { credentials: unknown[] }).credentials).toHaveLength(0);
+
+    // Missing Origin is refused (403); User 2 cannot revoke User 1's credential (404).
+    expect((await call(ctx, `/dashboard/api/credentials?id=${encodeURIComponent(tok1.id)}`, { method: "DELETE", headers: { Cookie: c1 } })).status).toBe(403);
+    expect((await call(ctx, `/dashboard/api/credentials?id=${encodeURIComponent(tok1.id)}`, { method: "DELETE", headers: { Cookie: c2, Origin: ctx.publicUrl } })).status).toBe(404);
+
+    // User 1 revokes only Client One; Client Two and CLI sync stay active.
+    const rev = await call(ctx, `/dashboard/api/credentials?id=${encodeURIComponent(tok1.id)}`, {
+      method: "DELETE",
+      headers: { Cookie: c1, Origin: ctx.publicUrl },
+    });
+    expect(rev.status).toBe(200);
+    const rpc = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "xtctx_cloud_status", arguments: {} } });
+    const res1 = await call(ctx, "/mcp", { method: "POST", token: tok1.token, body: rpc });
+    expect(res1.status).toBe(401);
+    expect(await res1.json()).toMatchObject({ error: "credential_revoked" });
+    expect((await call(ctx, "/mcp", { method: "POST", token: tok2.token, body: rpc })).status).toBe(200);
+    expect((await call(ctx, "/api/sync-capabilities", { method: "GET", token: t1 })).status).toBe(200);
+  });
 });
 
 describe("allowlist-only default", () => {
@@ -237,4 +319,41 @@ describe("access extension seam", () => {
     expect((await pool.query("SELECT COUNT(*)::int AS n FROM users WHERE id = 'github:999'")).rows[0].n).toBe(0);
     expect(calls).toEqual(["delete:github:999", "delete:github:999", "delete:github:999"]);
   });
+});
+
+it("creates and revokes a no-store scoped dashboard credential without uploading rights", async () => {
+  const ctx = createTestContext(pool);
+  const c1 = await dashboardCookie(ctx, "1");
+  const c2 = await dashboardCookie(ctx, "2");
+  const uploader = await mintFixtureToken(ctx, "1");
+  const other = await mintFixtureToken(ctx, "2");
+  const alpha = { repoUrl: "github.com/user1/alpha", name: "alpha" };
+  const beta = { repoUrl: "github.com/user2/beta", name: "beta" };
+  expect((await post(ctx, uploader, upload([session({}, [message(0, { content: "orchid" })])], { project: alpha }))).status).toBe(200);
+  expect((await post(ctx, other, upload([session({}, [message(0, { content: "telescope" })])], { project: beta }))).status).toBe(200);
+  const create = (projects: string[], origin?: string) => call(ctx, "/dashboard/api/credentials", {
+    method: "POST",
+    headers: { Cookie: c1, ...(origin ? { Origin: origin } : {}) },
+    body: JSON.stringify({ label: "My reader", projects }),
+  });
+  expect((await create([alpha.repoUrl])).status).toBe(403);
+  expect((await create([], ctx.publicUrl)).status).toBe(400);
+  expect(await (await create([beta.repoUrl], ctx.publicUrl)).json()).toEqual({ error: "unknown_project" });
+  expect((await create([alpha.repoUrl, alpha.repoUrl], ctx.publicUrl)).status).toBe(400);
+  const minted = await create([alpha.repoUrl], ctx.publicUrl);
+  expect(minted.status).toBe(201);
+  expect(minted.headers.get("Cache-Control")).toContain("no-store");
+  const { id, token, projects, endpoint, expires_in } = await minted.json() as { id: string; token: string; projects: string[]; endpoint: string; expires_in: number };
+  expect(projects).toEqual([alpha.repoUrl]); expect(endpoint).toBe(ctx.publicUrl + "/mcp"); expect(expires_in).toBe(90 * 86400);
+  const body = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "xtctx_cloud_recent_sessions", arguments: {} } });
+  const result = await call(ctx, "/mcp", { method: "POST", token, body });
+  expect(result.status).toBe(200);
+  const text = await result.text();
+  expect(text).toContain(alpha.repoUrl); expect(text).not.toContain(beta.repoUrl);
+  expect((await post(ctx, token, upload([]))).status).toBe(401);
+  const p = "/dashboard/api/credentials?id=" + encodeURIComponent(id);
+  expect((await call(ctx, p, { method: "DELETE", headers: { Cookie: c2, Origin: ctx.publicUrl } })).status).toBe(404);
+  expect((await call(ctx, p, { method: "DELETE", headers: { Cookie: c1, Origin: ctx.publicUrl } })).status).toBe(200);
+  expect((await call(ctx, "/mcp", { method: "POST", token, body })).status).toBe(401);
+  expect((await call(ctx, "/api/sync-capabilities", { token: uploader })).status).toBe(200);
 });

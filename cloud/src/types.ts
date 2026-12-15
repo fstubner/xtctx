@@ -82,6 +82,8 @@ export interface AuthUser {
   userId: string;
   username: string;
   deviceId?: string;
+  credentialId?: string;
+  allowedRepos?: readonly string[];
 }
 
 /** The MCP tools. */

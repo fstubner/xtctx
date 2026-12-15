@@ -24,8 +24,8 @@ const SERVER_INFO = { name: SERVER_NAME, version: SERVER_VERSION };
 const CACHE_PUBLIC = { ttlMs: 60 * 60 * 1000, cacheScope: "public" } as const;
 
 const INSTRUCTIONS =
-  "Transcripts you uploaded to xtctx cloud from your other machines. " +
-  "Call xtctx_cloud_status first to see which projects and devices have uploaded and when; " +
+  "Transcripts you uploaded to xtctx cloud from your other machines, scoped to the projects granted to this credential. " +
+  "Call xtctx_cloud_status first to see which granted projects and devices have uploaded and when; " +
   "then xtctx_cloud_recent_sessions, xtctx_cloud_session_detail, and xtctx_cloud_search_sessions. " +
   "For this machine's own sessions use the local xtctx tools.";
 
@@ -33,8 +33,8 @@ export const MCP_TOOLS = [
   {
     name: "xtctx_cloud_recent_sessions",
     description:
-      "List sessions uploaded to your xtctx cloud account, newest first. Covers every device and every " +
-      "project you have uploaded unless repo_url is given, which restricts it to one repository. " +
+      "List sessions uploaded to your xtctx cloud account within the projects granted to this credential, newest first. " +
+      "Optionally pass repo_url to narrow within the granted projects. " +
       "Use it to pick up work done on another machine; this machine's sessions are in the local xtctx tools.",
     inputSchema: {
       type: "object",
@@ -72,12 +72,12 @@ export const MCP_TOOLS = [
   {
     name: "xtctx_cloud_status",
     description:
-      "When each of your devices last uploaded each project to xtctx cloud, and how many sessions it holds. " +
-      "Tells a project that synced and has nothing new apart from one that never synced.",
+      "When each of your devices last uploaded each granted project to xtctx cloud, and how many sessions it holds. " +
+      "Scoped to the projects granted to this credential.",
     inputSchema: {
       type: "object",
       properties: {
-        repo_url: { type: "string", description: "Only this repository." },
+        repo_url: { type: "string", description: "Only this repository (within your granted projects)." },
         format: { type: "string", enum: ["markdown", "json"], description: "Default markdown." },
       },
     },
@@ -85,7 +85,7 @@ export const MCP_TOOLS = [
   {
     name: "xtctx_cloud_search_sessions",
     description:
-      "Search your uploaded transcript messages. Supports keyword, semantic, and hybrid when indexed. " +
+      "Search uploaded transcript messages within the projects granted to this credential. Supports keyword, semantic, and hybrid when indexed. " +
       "Reports any fallback and partial coverage explicitly. Results retain session references and message positions.",
     inputSchema: {
       type: "object",
@@ -168,6 +168,12 @@ export async function handleToolCall(
   name: string,
   args: Record<string, unknown>,
 ): Promise<Record<string, unknown> | null> {
+  // Fail closed: MCP calls require an explicit non-empty project grant on the credential.
+  if (!user.allowedRepos || user.allowedRepos.length === 0) {
+    return { isError: true, ...text("Credential has no granted projects.") };
+  }
+  const allowedRepos = user.allowedRepos;
+
   try {
     if (name === "xtctx_cloud_search_sessions") {
       const query = optionalString(args, "query")?.trim();
@@ -180,6 +186,7 @@ export async function handleToolCall(
           query,
           mode,
           repoUrl: optionalString(args, "repo_url"),
+          allowedRepos,
           limit: clampInt(args, "limit", 1, 25, 10),
         });
         if (fmt === "json") return text(JSON.stringify(result, null, 2));
@@ -212,6 +219,7 @@ export async function handleToolCall(
       const fmt = format(args);
       const sessions = await getRecentSessions(ctx, user.userId, {
         repoUrl: optionalString(args, "repo_url"),
+        allowedRepos,
         limit: clampInt(args, "limit", 1, 25, 5),
         toolFilter: optionalStrings(args, "tool_filter"),
         branchFilter: optionalStrings(args, "branch_filter"),
@@ -241,7 +249,11 @@ export async function handleToolCall(
       const fmt = format(args);
       const offset = clampInt(args, "offset", 0, Number.MAX_SAFE_INTEGER, 0);
       const limit = clampInt(args, "limit", 1, 100, 50);
-      const { session, messages } = await getSessionMessages(ctx, user.userId, sessionRef, { offset, limit });
+      const { session, messages } = await getSessionMessages(ctx, user.userId, sessionRef, {
+        offset,
+        limit,
+        allowedRepos,
+      });
       if (!session) {
         return {
           isError: true,
@@ -269,13 +281,13 @@ export async function handleToolCall(
 
     if (name === "xtctx_cloud_status") {
       const fmt = format(args);
-      const rows = await getUploadStatus(ctx, user.userId, optionalString(args, "repo_url"));
+      const rows = await getUploadStatus(ctx, user.userId, optionalString(args, "repo_url"), allowedRepos);
       if (fmt === "json") return text(JSON.stringify(rows, null, 2));
       if (rows.length === 0) {
         return text(
-          "Nothing has been uploaded to this xtctx cloud account" +
+          "No uploads are visible to this credential" +
             (args.repo_url ? " for that repository" : "") +
-            ". On the machine that has the sessions, run `xtctx sync enable` in the project, then `xtctx sync`.",
+            ". Ensure the project is granted to this credential and run `xtctx sync enable` then `xtctx sync` on the machine that has the sessions.",
         );
       }
       const lines = ["## xtctx cloud uploads", "", "| Project | Device | Last upload | Sessions |", "|---|---|---|---|"];
@@ -432,7 +444,14 @@ export async function processMessage(
         if (!result) return rpcError(modern ? 400 : 200, id, ERR.invalidParams, `Unknown tool: ${name}`);
         return reply(result);
       } catch (err) {
-        console.error(JSON.stringify({ event: "tool_call_failed", tool: name, userId: user.userId, error: String(err) }));
+        console.error(
+          JSON.stringify({
+            event: "tool_call_failed",
+            tool: name,
+            userId: user.userId,
+            errorType: err instanceof Error ? err.name : "Error",
+          }),
+        );
         return rpcError(500, id, ERR.internal, "Internal error");
       }
     }
